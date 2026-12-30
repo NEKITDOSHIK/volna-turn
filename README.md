@@ -64,9 +64,6 @@ flutter pub get
 flutter build windows --release
 ```
 
-Готовое приложение: `frontend/build/windows/x64/runner/Release/volna.exe`
-(рядом лежат `flutter_windows.dll`, `rust_lib_frontend.dll` и папка `data`).
-
 ### iOS (только на macOS)
 
 На Windows собрать `.ipa` нельзя: нужны Xcode и CocoaPods. На Mac выполните:
