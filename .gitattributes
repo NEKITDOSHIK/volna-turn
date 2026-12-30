@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 amurcanov
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+# Shell-скрипты и .desktop-файлы должны сохранять LF даже при core.autocrlf=true.
+*.sh text eol=lf
+*.desktop text eol=lf
