@@ -81,6 +81,24 @@ pub async fn chat_send_attachment(
         .map_err(map_err)
 }
 
+pub async fn chat_cancel_attachment(upload_id: String) -> anyhow::Result<()> {
+    ChatService::global()
+        .cancel_upload(upload_id)
+        .await
+        .map_err(map_err)
+}
+
+pub async fn chat_room_action(
+    action: String,
+    target: String,
+    flag: bool,
+) -> anyhow::Result<()> {
+    ChatService::global()
+        .room_action(action, target, flag)
+        .await
+        .map_err(map_err)
+}
+
 pub async fn chat_disconnect() -> anyhow::Result<()> {
     ChatService::global().disconnect().await.map_err(map_err)
 }

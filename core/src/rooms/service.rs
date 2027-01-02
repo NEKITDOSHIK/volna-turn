@@ -30,10 +30,10 @@ use super::signaling::SignalHandle;
 use super::store::{delete_room_dir, list_saved, room_dir, LocalStore, Role, StoredFile};
 use super::turn_link::LinkHandle;
 use crate::net::turn::TurnAllocation;
-use crate::vk::TurnCredentials;
+use crate::vk::{CallJoin, TurnCredentials};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -74,6 +74,7 @@ pub struct UiMember {
     pub id: String,
     pub nickname: String,
     pub is_owner: bool,
+    pub is_admin: bool,
     pub online: bool,
 }
 
@@ -86,6 +87,7 @@ pub struct UiPending {
 
 #[derive(Clone, Serialize)]
 pub struct UiMessage {
+    pub id: String,
     pub sender_id: String,
     pub nickname: String,
     pub text: String,
@@ -93,6 +95,9 @@ pub struct UiMessage {
     pub mine: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<UiAttachment>,
+    /// Outgoing delivery state: sending | sent | cancelled | failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -105,6 +110,7 @@ pub struct UiAttachment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub complete: bool,
+    pub cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub received: u32,
@@ -141,6 +147,7 @@ pub(super) struct GuestPendingNet {
 
 pub(super) struct GuestLinkState {
     pub(super) instance_id: String,
+    pub(super) relay_addr: SocketAddr,
     pub(super) link: LinkHandle,
     pub(super) last_seq: u64,
     pub(super) approval_blob: String,
@@ -149,6 +156,7 @@ pub(super) struct GuestLinkState {
 pub(super) struct PendingRequest {
     pub(super) instance_id: String,
     pub(super) nickname: String,
+    pub(super) member_key: String,
     pub(super) pubkey: [u8; 32],
     pub(super) relay_addr: SocketAddr,
     pub(super) requested_at_ms: u64,
@@ -174,6 +182,15 @@ pub(super) struct ActiveSession {
     pub(super) instance_id: String,
     pub(super) owner_instance_id: String,
     pub(super) owner_signal_id: Option<String>,
+    /// Timestamp used to resolve two owners claiming the same VK call link.
+    pub(super) claim_started_at_ms: u64,
+    /// VK call bundle used to reconnect signaling after long sessions.
+    pub(super) call: Option<CallJoin>,
+    pub(super) signaling_reconnecting: bool,
+    /// True while a guest is moving to a new hub owner after Takeover/HubOffer.
+    pub(super) migrating: bool,
+    /// Guest: freshly allocated relay waiting for HubReady.
+    pub(super) hub_allocation: Option<(Arc<TurnAllocation>, SocketAddr)>,
     pub(super) signal: Option<SignalHandle>,
     /// Owner: TURN credentials used for each guest's own allocation.
     pub(super) turn: Option<TurnCredentials>,
@@ -190,6 +207,11 @@ pub(super) struct ActiveSession {
     pub(super) store_persisted: bool,
     pub(super) messages: Vec<UiMessage>,
     pub(super) attachments: HashMap<String, AttachmentState>,
+    pub(super) admins: Vec<String>,
+    pub(super) banned: Vec<String>,
+    /// Normalized nickname -> owning device member_key (owner-side registry).
+    pub(super) nickname_owners: BTreeMap<String, String>,
+    pub(super) deleted_ids: HashSet<String>,
     pub(super) next_seq: u64,
     pub(super) phase: Phase,
     pub(super) status: Option<String>,
@@ -224,6 +246,11 @@ impl ActiveSession {
             instance_id: owner_instance_id.clone(),
             owner_instance_id,
             owner_signal_id: None,
+            claim_started_at_ms: 0,
+            call: None,
+            signaling_reconnecting: false,
+            migrating: false,
+            hub_allocation: None,
             signal: None,
             turn: None,
             guest_net: None,
@@ -236,6 +263,10 @@ impl ActiveSession {
             store_persisted: false,
             messages: Vec::new(),
             attachments: HashMap::new(),
+            admins: Vec::new(),
+            banned: Vec::new(),
+            nickname_owners: BTreeMap::new(),
+            deleted_ids: HashSet::new(),
             next_seq: 1,
             phase: Phase::Preparing,
             status: None,
@@ -263,6 +294,11 @@ impl ActiveSession {
             instance_id,
             owner_instance_id: String::new(),
             owner_signal_id: None,
+            claim_started_at_ms: 0,
+            call: None,
+            signaling_reconnecting: false,
+            migrating: false,
+            hub_allocation: None,
             signal: None,
             turn: None,
             guest_net: None,
@@ -275,6 +311,10 @@ impl ActiveSession {
             store_persisted: false,
             messages: Vec::new(),
             attachments: HashMap::new(),
+            admins: Vec::new(),
+            banned: Vec::new(),
+            nickname_owners: BTreeMap::new(),
+            deleted_ids: HashSet::new(),
             next_seq: 1,
             phase: Phase::Preparing,
             status: None,
@@ -324,6 +364,7 @@ impl ChatService {
             shared: shared.clone(),
             session: None,
             next_generation: 1,
+            uploads: HashMap::new(),
         };
         // `chat_poll` is a synchronous FRB call executed on the bridge's
         // thread pool, i.e. without a Tokio runtime context, so the director
@@ -441,6 +482,26 @@ impl ChatService {
         .await
     }
 
+    pub async fn cancel_upload(&self, upload_id: String) -> Result<(), String> {
+        self.request(|reply| Command::CancelUpload { upload_id, reply })
+            .await
+    }
+
+    pub async fn room_action(
+        &self,
+        action: String,
+        target: String,
+        flag: bool,
+    ) -> Result<(), String> {
+        self.request(|reply| Command::RoomAction {
+            action,
+            target,
+            flag,
+            reply,
+        })
+        .await
+    }
+
     pub async fn disconnect(&self) -> Result<(), String> {
         self.request(|reply| Command::Disconnect { reply }).await
     }
@@ -462,6 +523,8 @@ pub(super) struct Director {
     pub(super) shared: Arc<Mutex<SharedUi>>,
     pub(super) session: Option<ActiveSession>,
     pub(super) next_generation: u64,
+    /// Active outgoing attachment upload tasks keyed by attachment id.
+    pub(super) uploads: HashMap<String, tokio::task::AbortHandle>,
 }
 
 impl Director {
@@ -510,6 +573,7 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
             id: entry.id.clone(),
             nickname: entry.nickname.clone(),
             is_owner: entry.is_owner,
+            is_admin: session.admins.contains(&entry.id),
             online: true,
         })
         .collect();
@@ -579,6 +643,15 @@ pub(super) fn persist_session_store(session: &mut ActiveSession) -> bool {
     match result {
         Ok(()) => {
             session.store_persisted = true;
+            if let Some(store) = session.store.as_ref()
+                && store.data.role == Role::Guest
+            {
+                super::store::remember_room_identity(
+                    &store.data.room_id,
+                    &store.data.member_key,
+                    &store.data.own_ids,
+                );
+            }
             true
         }
         Err(error) => {
@@ -666,6 +739,8 @@ pub(super) fn seal_chat_frame(
         text: text.to_owned(),
         sent_at_ms,
         attachment: None,
+        attachment_cancel: None,
+        deleted_ids: Vec::new(),
     };
     let json = serde_json::to_vec(&payload)?;
     let frame = crate::rooms::frames::seal(room_id, sender_id, sequence, &json, room_key)?;
@@ -679,6 +754,8 @@ pub(super) struct DecodedChat {
     pub text: String,
     pub sent_at_ms: u64,
     pub attachment: Option<AttachmentChunk>,
+    pub attachment_cancel: Option<String>,
+    pub deleted_ids: Vec<String>,
 }
 
 /// Open and validate a base64 `MGS1` frame.
@@ -699,6 +776,8 @@ pub(super) fn decode_chat_frame(
             text: payload.text,
             sent_at_ms: payload.sent_at_ms,
             attachment: payload.attachment,
+            attachment_cancel: payload.attachment_cancel,
+            deleted_ids: payload.deleted_ids,
         }),
         Err(_) => Ok(DecodedChat {
             sender_id: sender,
@@ -706,12 +785,14 @@ pub(super) fn decode_chat_frame(
             text: String::from_utf8(plain).context("некорректный текст сообщения")?,
             sent_at_ms: 0,
             attachment: None,
+            attachment_cancel: None,
+            deleted_ids: Vec::new(),
         }),
     }
 }
 
 pub(super) fn attachment_ui(room_id: &str, state: &AttachmentState) -> UiAttachment {
-    let path = if state.complete {
+    let path = if !state.cancelled && (state.complete || state.local_ready) {
         attachments::media_path(room_id, &state.meta)
             .ok()
             .map(|path| path.to_string_lossy().into_owned())
@@ -727,6 +808,7 @@ pub(super) fn attachment_ui(room_id: &str, state: &AttachmentState) -> UiAttachm
         duration_ms: (state.meta.kind == "voice" && state.meta.duration_ms > 0)
             .then_some(state.meta.duration_ms),
         complete: state.complete,
+        cancelled: state.cancelled,
         path,
         received: state.received_count(),
         chunks: state.meta.chunk_count,
@@ -739,6 +821,8 @@ pub(super) enum IngestOutcome {
     Text,
     AttachmentProgress,
     AttachmentCompleted,
+    AttachmentCancelled,
+    Deletion,
 }
 
 impl IngestOutcome {
@@ -746,12 +830,39 @@ impl IngestOutcome {
         self != Self::Rejected
     }
 
-    /// Text messages and finished attachments are flushed to disk immediately;
-    /// intermediate attachment chunks are persisted only when the next full
-    /// save happens (or on completion/disconnect) to avoid rewriting the whole
-    /// encrypted store for every chunk.
+    /// Text messages and finished/cancelled attachments are flushed to disk
+    /// immediately; intermediate attachment chunks are persisted only when the
+    /// next full save happens (or on completion/disconnect) to avoid rewriting
+    /// the whole encrypted store for every chunk.
     pub(super) fn should_persist(self) -> bool {
-        matches!(self, Self::Text | Self::AttachmentCompleted)
+        matches!(
+            self,
+            Self::Text | Self::AttachmentCompleted | Self::AttachmentCancelled | Self::Deletion
+        )
+    }
+}
+
+/// Remove one message (and its attachment file/state) as deleted for everyone.
+pub(super) fn apply_deletion(
+    messages: &mut Vec<UiMessage>,
+    states: &mut HashMap<String, AttachmentState>,
+    deleted_ids: &mut HashSet<String>,
+    room_id: &str,
+    id: &str,
+) {
+    if id.is_empty() {
+        return;
+    }
+    deleted_ids.insert(id.to_owned());
+    if let Some(index) = messages.iter().position(|message| message.id == id) {
+        let message = messages.remove(index);
+        if let Some(attachment) = message.attachment {
+            if let Some(state) = states.remove(&attachment.id) {
+                if let Ok(path) = attachments::media_path(room_id, &state.meta) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
     }
 }
 
@@ -764,6 +875,59 @@ pub(super) fn ingest_decoded_frame(
     decoded: DecodedChat,
     mine: bool,
 ) -> IngestOutcome {
+    if !decoded.deleted_ids.is_empty() {
+        let room_id = session.room_link.room_id.clone();
+        let already_stored = session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.history.iter().any(|known| known == frame_b64));
+        if !already_stored
+            && let Some(store) = session.store.as_mut()
+        {
+            store.push_frame(frame_b64);
+        }
+        for id in &decoded.deleted_ids {
+            apply_deletion(
+                &mut session.messages,
+                &mut session.attachments,
+                &mut session.deleted_ids,
+                &room_id,
+                id,
+            );
+        }
+        return IngestOutcome::Deletion;
+    }
+    if let Some(cancel_id) = decoded.attachment_cancel.clone() {
+        let room_id = session.room_link.room_id.clone();
+        let already_stored = session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.history.iter().any(|known| known == frame_b64));
+        if !already_stored
+            && let Some(store) = session.store.as_mut()
+        {
+            store.push_frame(frame_b64);
+        }
+        attachments::cancel_attachment(&room_id, &mut session.attachments, &cancel_id);
+        if let Some(ui) = session
+            .attachments
+            .get(&cancel_id)
+            .map(|state| attachment_ui(&room_id, state))
+        {
+            if let Some(existing) = session.messages.iter_mut().find(|message| {
+                message
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|attachment| attachment.id == cancel_id)
+            }) {
+                existing.attachment = Some(ui);
+                if existing.mine {
+                    existing.status = Some("cancelled".to_owned());
+                }
+            }
+        }
+        return IngestOutcome::AttachmentCancelled;
+    }
     if let Some(chunk) = decoded.attachment {
         let room_id = session.room_link.room_id.clone();
         match attachments::accept_chunk(&room_id, &mut session.attachments, &chunk) {
@@ -802,12 +966,14 @@ pub(super) fn ingest_decoded_frame(
                         .cloned()
                         .unwrap_or_else(|| decoded.sender_id.clone());
                     session.push_message(UiMessage {
+                        id: meta.id.clone(),
                         sender_id: decoded.sender_id,
                         nickname,
                         text: String::new(),
                         sent_at_ms: decoded.sent_at_ms,
                         mine,
                         attachment: Some(ui),
+                        status: mine.then(|| "sent".to_owned()),
                     });
                 }
                 if complete_now {
@@ -837,12 +1003,14 @@ pub(super) fn ingest_decoded_frame(
             .cloned()
             .unwrap_or_else(|| decoded.sender_id.clone());
         session.push_message(UiMessage {
+            id: format!("{}:{}", decoded.sender_id, decoded.sequence),
             sender_id: decoded.sender_id,
             nickname,
             text: decoded.text,
             sent_at_ms: decoded.sent_at_ms,
             mine,
             attachment: None,
+            status: mine.then(|| "sent".to_owned()),
         });
         IngestOutcome::Text
     }
@@ -854,14 +1022,44 @@ pub(super) fn rebuild_messages_from_history(
     data: &StoredFile,
     room_id: &str,
     room_key: &[u8; 32],
-) -> (Vec<UiMessage>, HashMap<String, AttachmentState>) {
+) -> (Vec<UiMessage>, HashMap<String, AttachmentState>, HashSet<String>) {
     let mut messages: Vec<UiMessage> = Vec::new();
     let mut attachments: HashMap<String, AttachmentState> = HashMap::new();
+    let mut deleted_ids: HashSet<String> = HashSet::new();
     for frame in &data.history {
         let Ok(decoded) = decode_chat_frame(room_id, room_key, frame) else {
             continue;
         };
         let mine = data.is_own(&decoded.sender_id);
+        if !decoded.deleted_ids.is_empty() {
+            for id in &decoded.deleted_ids {
+                apply_deletion(
+                    &mut messages,
+                    &mut attachments,
+                    &mut deleted_ids,
+                    room_id,
+                    id,
+                );
+            }
+            continue;
+        }
+        if let Some(cancel_id) = &decoded.attachment_cancel {
+            attachments::cancel_attachment(room_id, &mut attachments, cancel_id);
+            if let Some(ui) = attachments
+                .get(cancel_id)
+                .map(|state| attachment_ui(room_id, state))
+            {
+                if let Some(existing) = messages.iter_mut().find(|message| {
+                    message
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|attachment| attachment.id == *cancel_id)
+                }) {
+                    existing.attachment = Some(ui);
+                }
+            }
+            continue;
+        }
         if let Some(chunk) = &decoded.attachment {
             let Ok((meta, _complete)) =
                 attachments::accept_chunk(room_id, &mut attachments, chunk)
@@ -886,12 +1084,14 @@ pub(super) fn rebuild_messages_from_history(
                     .cloned()
                     .unwrap_or_else(|| decoded.sender_id.clone());
                 messages.push(UiMessage {
+                    id: meta.id.clone(),
                     sender_id: decoded.sender_id,
                     nickname,
                     text: String::new(),
                     sent_at_ms: decoded.sent_at_ms,
                     mine,
                     attachment: Some(ui),
+                    status: None,
                 });
             }
         } else {
@@ -901,12 +1101,14 @@ pub(super) fn rebuild_messages_from_history(
                 .cloned()
                 .unwrap_or_else(|| decoded.sender_id.clone());
             messages.push(UiMessage {
+                id: format!("{}:{}", decoded.sender_id, decoded.sequence),
                 sender_id: decoded.sender_id,
                 nickname,
                 text: decoded.text,
                 sent_at_ms: decoded.sent_at_ms,
                 mine,
                 attachment: None,
+                status: None,
             });
         }
     }
@@ -914,7 +1116,16 @@ pub(super) fn rebuild_messages_from_history(
         let excess = messages.len() - MAX_UI_MESSAGES;
         messages.drain(..excess);
     }
-    (messages, attachments)
+    for message in &mut messages {
+        if message.mine {
+            let cancelled = message
+                .attachment
+                .as_ref()
+                .is_some_and(|attachment| attachment.cancelled);
+            message.status = Some(if cancelled { "cancelled" } else { "sent" }.to_owned());
+        }
+    }
+    (messages, attachments, deleted_ids)
 }
 
 // ---------------------------------------------------------------------------

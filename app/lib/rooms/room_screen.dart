@@ -573,6 +573,172 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Future<void> _cancelAttachment(String uploadId) async {
+    try {
+      await chatCancelAttachment(uploadId: uploadId);
+      await _poll();
+    } catch (error) {
+      _showMessage(_cleanError(error));
+    }
+  }
+
+  Future<void> _roomAction(String action, String target, bool flag) async {
+    try {
+      await chatRoomAction(action: action, target: target, flag: flag);
+      await _poll();
+    } catch (error) {
+      _showMessage(_cleanError(error));
+    }
+  }
+
+  Future<void> _confirmRemoveMember(_Member member) async {
+    var ban = false;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Удалить участника?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Участник ${member.nickname} будет отключён от комнаты.',
+                style: const TextStyle(color: VolnaColors.textMuted, height: 1.4),
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: ban,
+                title: const Text('Забанить в комнате'),
+                subtitle: const Text('Не пускать снова с этим ником'),
+                onChanged: (value) => setDialogState(() => ban = value),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: VolnaColors.coral,
+                foregroundColor: const Color(0xFF1C0509),
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(ban ? 'Удалить и забанить' : 'Удалить'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed == true) {
+      await _roomAction('remove_member', member.id, ban);
+    }
+  }
+
+  Future<void> _confirmDeleteMessage(_ChatMessage message) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Удалить сообщение?'),
+        content: const Text(
+          'Сообщение будет удалено у всех участников комнаты.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: VolnaColors.coral,
+              foregroundColor: const Color(0xFF1C0509),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Удалить'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _roomAction('delete_message', message.id, false);
+    }
+  }
+
+  Future<void> _confirmTransferOwner(_Member member) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Передать владельца?'),
+        content: Text(
+          'Участник ${member.nickname} станет новым владельцем комнаты. '
+          'Комната продолжит работать без вас; вы выйдете из неё и сможете '
+          'вернуться как обычный участник.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Передать'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await chatRoomAction(
+        action: 'transfer_owner',
+        target: member.id,
+        flag: false,
+      );
+    } catch (error) {
+      _showMessage(_cleanError(error));
+    }
+    await _poll();
+    await _refreshSavedRooms();
+  }
+
+  Future<void> _confirmDeleteRoom() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Удалить комнату?'),
+        content: const Text(
+          'Комната будет закрыта для всех участников, а её локальные данные и '
+          'история удалены с этого устройства без возможности восстановления.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: VolnaColors.coral,
+              foregroundColor: const Color(0xFF1C0509),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Удалить комнату'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      try {
+        await chatRoomAction(action: 'delete_room', target: '', flag: false);
+      } catch (error) {
+        _showMessage(_cleanError(error));
+      }
+      await _poll();
+      await _refreshSavedRooms();
+    }
+  }
+
   Future<void> _approve(String instanceId) async {
     try {
       await chatApprove(instanceId: instanceId);
@@ -613,10 +779,10 @@ class _ChatScreenState extends State<ChatScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Выйти из комнаты?'),
         content: const Text(
-          'Комната останется сохранённой на этом устройстве в зашифрованном '
-          'виде. Вернуться в неё можно будет из списка сохранённых комнат по '
-          'паролю. Чтобы удалить комнату с устройства, нажмите на корзину в '
-          'списке сохранённых комнат.',
+          'Комната останется сохранённой на устройстве, но локальная история '
+          'переписки при выходе удаляется — при возврате её пришлют участники '
+          'комнаты. Если вы владелец и в комнате есть другие участники, '
+          'владение перейдёт одному из них, и комната продолжит работать.',
         ),
         actions: [
           TextButton(
@@ -2269,6 +2435,16 @@ class _ChatScreenState extends State<ChatScreen> {
               }
             },
           ),
+          IconButton(
+            tooltip: 'Удалить комнату',
+            visualDensity: VisualDensity.compact,
+            onPressed: _confirmDeleteRoom,
+            icon: const Icon(
+              Icons.delete_forever_rounded,
+              size: 20,
+              color: VolnaColors.coral,
+            ),
+          ),
         ],
       ),
     );
@@ -2311,6 +2487,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _buildChatArea(_Snapshot snap, {bool compact = false}) {
     final connected = snap.phase == 'connected';
+    final canModerate = snap.isOwner ||
+        snap.members.any((member) => member.id == snap.memberId && member.isAdmin);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2337,8 +2515,15 @@ class _ChatScreenState extends State<ChatScreen> {
                         ? const EdgeInsets.fromLTRB(10, 12, 10, 6)
                         : const EdgeInsets.fromLTRB(16, 16, 16, 8),
                     itemCount: snap.messages.length,
-                    itemBuilder: (_, index) =>
-                        _MessageBubble(message: snap.messages[index]),
+                    itemBuilder: (_, index) {
+                      final message = snap.messages[index];
+                      return _MessageBubble(
+                        message: message,
+                        onCancelAttachment: _cancelAttachment,
+                        canDelete: message.mine || canModerate,
+                        onDelete: () => _confirmDeleteMessage(message),
+                      );
+                    },
                   ),
           ),
         ),
@@ -2760,6 +2945,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _memberRow(_Snapshot snap, _Member member) {
     final isMe = member.id == snap.memberId;
+    final iAmOwner = snap.isOwner;
+    final iAmAdmin = snap.members.any(
+      (entry) => entry.id == snap.memberId && entry.isAdmin,
+    );
+    final canRemove = !member.isOwner && !isMe && (iAmOwner || iAmAdmin);
+    final canToggleAdmin = iAmOwner && !member.isOwner && !isMe;
+    final canTransfer = iAmOwner && !member.isOwner && !isMe;
     final color = volnaAvatarColor(member.id.isEmpty ? member.nickname : member.id);
     final initial = member.nickname.isEmpty
         ? '?'
@@ -2814,6 +3006,63 @@ class _ChatScreenState extends State<ChatScreen> {
                   color: VolnaColors.amber,
                 ),
               ),
+            )
+          else if (member.isAdmin)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: VolnaColors.violet.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: const Text(
+                'админ',
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  color: VolnaColors.violet,
+                ),
+              ),
+            ),
+          if (canRemove || canToggleAdmin || canTransfer)
+            PopupMenuButton<String>(
+              tooltip: 'Действия',
+              padding: EdgeInsets.zero,
+              icon: const Icon(
+                Icons.more_vert_rounded,
+                size: 18,
+                color: VolnaColors.textFaint,
+              ),
+              onSelected: (value) {
+                if (value == 'remove') {
+                  _confirmRemoveMember(member);
+                } else if (value == 'admin') {
+                  _roomAction('set_admin', member.id, !member.isAdmin);
+                } else if (value == 'transfer') {
+                  _confirmTransferOwner(member);
+                }
+              },
+              itemBuilder: (_) => [
+                if (canToggleAdmin)
+                  PopupMenuItem(
+                    value: 'admin',
+                    child: Text(
+                      member.isAdmin ? 'Снять админа' : 'Назначить админом',
+                    ),
+                  ),
+                if (canTransfer)
+                  const PopupMenuItem(
+                    value: 'transfer',
+                    child: Text('Передать владельца'),
+                  ),
+                if (canRemove)
+                  const PopupMenuItem(
+                    value: 'remove',
+                    child: Text(
+                      'Удалить участника',
+                      style: TextStyle(color: VolnaColors.coral),
+                    ),
+                  ),
+              ],
             ),
         ],
       ),
@@ -2850,9 +3099,17 @@ class _ChatScreenState extends State<ChatScreen> {
 // ---------------------------------------------------------------------------
 
 class _MessageBubble extends StatelessWidget {
-  const _MessageBubble({required this.message});
+  const _MessageBubble({
+    required this.message,
+    this.onCancelAttachment,
+    this.canDelete = false,
+    this.onDelete,
+  });
 
   final _ChatMessage message;
+  final void Function(String uploadId)? onCancelAttachment;
+  final bool canDelete;
+  final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -2920,11 +3177,38 @@ class _MessageBubble extends StatelessWidget {
                   ),
                 ),
               ],
+              if (mine) ...[
+                const SizedBox(width: 8),
+                _messageStatusBadge(message.status),
+              ],
+              if (canDelete && message.id.isNotEmpty && onDelete != null) ...[
+                const SizedBox(width: 2),
+                InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: onDelete,
+                  child: const Padding(
+                    padding: EdgeInsets.all(2),
+                    child: Icon(
+                      Icons.delete_outline_rounded,
+                      size: 14,
+                      color: VolnaColors.textFaint,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
           const SizedBox(height: 3),
           if (message.attachment != null) ...[
-            _AttachmentView(attachment: message.attachment!),
+            _AttachmentView(
+              attachment: message.attachment!,
+              status: message.status,
+              onCancel: message.mine &&
+                      message.status == 'sending' &&
+                      onCancelAttachment != null
+                  ? () => onCancelAttachment!(message.attachment!.id)
+                  : null,
+            ),
             if (message.text.isNotEmpty) ...[
               const SizedBox(height: 5),
               SelectableText(
@@ -2984,24 +3268,140 @@ class _MessageBubble extends StatelessWidget {
 // Вложения в сообщениях
 // ---------------------------------------------------------------------------
 
+Widget _messageStatusBadge(String? status) {
+  final (String label, IconData icon, Color color) = switch (status) {
+    'sending' => ('Отправляется…', Icons.schedule_rounded, VolnaColors.textFaint),
+    'cancelled' => ('Отменено', Icons.block_rounded, VolnaColors.coral),
+    'failed' => ('Не отправлено', Icons.error_outline_rounded, VolnaColors.coral),
+    _ => ('Отправлено', Icons.done_all_rounded, VolnaColors.aqua),
+  };
+  return Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 12, color: color),
+      const SizedBox(width: 3),
+      Text(
+        label,
+        style: TextStyle(
+          fontSize: 10,
+          color: color,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    ],
+  );
+}
+
 class _AttachmentView extends StatelessWidget {
-  const _AttachmentView({required this.attachment});
+  const _AttachmentView({
+    required this.attachment,
+    required this.status,
+    this.onCancel,
+  });
 
   final _ChatAttachment attachment;
+  final String? status;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
     switch (attachment.kind) {
       case 'image':
-        return _ImageAttachment(attachment: attachment);
+        return _ImageAttachment(
+          attachment: attachment,
+          status: status,
+          onCancel: onCancel,
+        );
       case 'voice':
-        return _VoiceAttachmentPlayer(attachment: attachment);
+        return _VoiceAttachmentPlayer(
+          attachment: attachment,
+          status: status,
+          onCancel: onCancel,
+        );
       case 'video':
-        return _FileAttachmentCard(attachment: attachment, isVideo: true);
+        return _FileAttachmentCard(
+          attachment: attachment,
+          isVideo: true,
+          status: status,
+          onCancel: onCancel,
+        );
       default:
-        return _FileAttachmentCard(attachment: attachment, isVideo: false);
+        return _FileAttachmentCard(
+          attachment: attachment,
+          isVideo: false,
+          status: status,
+          onCancel: onCancel,
+        );
     }
   }
+}
+
+Widget _cancelledAttachmentCard(_ChatAttachment attachment) {
+  return Container(
+    width: 250,
+    padding: const EdgeInsets.all(10),
+    decoration: BoxDecoration(
+      color: VolnaColors.surfaceHigh.withValues(alpha: 0.45),
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: VolnaColors.strokeSoft),
+    ),
+    child: Row(
+      children: [
+        const Icon(Icons.block_rounded, color: VolnaColors.coral, size: 22),
+        const SizedBox(width: 9),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                attachment.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: VolnaColors.textMuted,
+                ),
+              ),
+              const SizedBox(height: 2),
+              const Text(
+                'Отправка отменена',
+                style: TextStyle(fontSize: 11, color: VolnaColors.coral),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _cancelUploadButton(VoidCallback? onCancel) {
+  if (onCancel == null) return const SizedBox.shrink();
+  return Material(
+    color: Colors.black.withValues(alpha: 0.55),
+    shape: const CircleBorder(),
+    child: InkWell(
+      customBorder: const CircleBorder(),
+      onTap: onCancel,
+      child: const Padding(
+        padding: EdgeInsets.all(5),
+        child: Icon(Icons.close_rounded, size: 16, color: Colors.white),
+      ),
+    ),
+  );
+}
+
+Widget _uploadProgressLine(_ChatAttachment attachment) {
+  return ClipRRect(
+    borderRadius: BorderRadius.circular(4),
+    child: LinearProgressIndicator(
+      value: attachment.progress > 0 ? attachment.progress : null,
+      minHeight: 4,
+      backgroundColor: VolnaColors.surfaceSoft,
+      color: VolnaColors.aqua,
+    ),
+  );
 }
 
 Widget _attachmentProgress(_ChatAttachment attachment, String label) {
@@ -3054,73 +3454,134 @@ Widget _attachmentProgress(_ChatAttachment attachment, String label) {
 }
 
 class _ImageAttachment extends StatelessWidget {
-  const _ImageAttachment({required this.attachment});
+  const _ImageAttachment({
+    required this.attachment,
+    required this.status,
+    this.onCancel,
+  });
 
   final _ChatAttachment attachment;
+  final String? status;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
+    if (attachment.cancelled) return _cancelledAttachmentCard(attachment);
     final path = attachment.path;
-    if (!attachment.complete || path == null) {
+    if (path == null) {
       return _attachmentProgress(attachment, 'Загрузка изображения…');
     }
     final file = File(path);
+    final sending = status == 'sending';
+    final preview = ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Image.file(
+        file,
+        width: 260,
+        height: 190,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => Container(
+          width: 260,
+          height: 120,
+          color: VolnaColors.surfaceSoft,
+          alignment: Alignment.center,
+          child: const Icon(
+            Icons.broken_image_rounded,
+            color: VolnaColors.textFaint,
+            size: 36,
+          ),
+        ),
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        GestureDetector(
-          onTap: () => showDialog<void>(
-            context: context,
-            builder: (dialogContext) => Dialog(
-              backgroundColor: Colors.black,
-              insetPadding: const EdgeInsets.all(12),
-              child: Stack(
-                children: [
-                  InteractiveViewer(
-                    child: Center(
-                      child: Image.file(
-                        file,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, _, _) => const Icon(
-                          Icons.broken_image_rounded,
-                          color: Colors.white54,
-                          size: 64,
+        Stack(
+          children: [
+            sending
+                ? preview
+                : GestureDetector(
+                    onTap: () => showDialog<void>(
+                      context: context,
+                      builder: (dialogContext) => Dialog(
+                        backgroundColor: Colors.black,
+                        insetPadding: const EdgeInsets.all(12),
+                        child: Stack(
+                          children: [
+                            InteractiveViewer(
+                              child: Center(
+                                child: Image.file(
+                                  file,
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (_, _, _) => const Icon(
+                                    Icons.broken_image_rounded,
+                                    color: Colors.white54,
+                                    size: 64,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              right: 4,
+                              top: 4,
+                              child: IconButton(
+                                icon: const Icon(
+                                  Icons.close_rounded,
+                                  color: Colors.white,
+                                ),
+                                onPressed: () => Navigator.pop(dialogContext),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
+                    child: preview,
                   ),
-                  Positioned(
-                    right: 4,
-                    top: 4,
-                    child: IconButton(
-                      icon: const Icon(Icons.close_rounded, color: Colors.white),
-                      onPressed: () => Navigator.pop(dialogContext),
+            if (sending)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(8, 18, 8, 6),
+                  decoration: BoxDecoration(
+                    borderRadius: const BorderRadius.vertical(
+                      bottom: Radius.circular(10),
+                    ),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: 0.7),
+                      ],
                     ),
                   ),
-                ],
-              ),
-            ),
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: Image.file(
-              file,
-              width: 260,
-              height: 190,
-              fit: BoxFit.cover,
-              errorBuilder: (_, _, _) => Container(
-                width: 260,
-                height: 120,
-                color: VolnaColors.surfaceSoft,
-                alignment: Alignment.center,
-                child: const Icon(
-                  Icons.broken_image_rounded,
-                  color: VolnaColors.textFaint,
-                  size: 36,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _uploadProgressLine(attachment),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Отправка… ${(attachment.progress * 100).round()}%',
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
-          ),
+            if (sending)
+              Positioned(
+                right: 6,
+                top: 6,
+                child: _cancelUploadButton(onCancel),
+              ),
+          ],
         ),
         const SizedBox(height: 4),
         Text(
@@ -3152,15 +3613,23 @@ Future<void> _openAttachment(BuildContext context, String path) async {
 }
 
 class _FileAttachmentCard extends StatelessWidget {
-  const _FileAttachmentCard({required this.attachment, required this.isVideo});
+  const _FileAttachmentCard({
+    required this.attachment,
+    required this.isVideo,
+    required this.status,
+    this.onCancel,
+  });
 
   final _ChatAttachment attachment;
   final bool isVideo;
+  final String? status;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
+    if (attachment.cancelled) return _cancelledAttachmentCard(attachment);
     final path = attachment.path;
-    final ready = attachment.complete && path != null;
+    final sending = status == 'sending';
     final color = isVideo ? VolnaColors.violet : VolnaColors.amber;
     return Container(
       width: 260,
@@ -3209,7 +3678,7 @@ class _FileAttachmentCard extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       '${isVideo ? 'Видео' : 'Файл'} · ${formatBytes(attachment.size)}'
-                      '${ready ? '' : ' · загрузка ${(attachment.progress * 100).round()}%'}',
+                      '${sending ? ' · отправка ${(attachment.progress * 100).round()}%' : (attachment.complete ? '' : ' · загрузка ${(attachment.progress * 100).round()}%')}',
                       style: const TextStyle(
                         fontSize: 10.5,
                         color: VolnaColors.textFaint,
@@ -3218,20 +3687,16 @@ class _FileAttachmentCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (sending) ...[
+                const SizedBox(width: 4),
+                _cancelUploadButton(onCancel),
+              ],
             ],
           ),
-          if (!ready) ...[
+          if (!attachment.complete || sending) ...[
             const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: LinearProgressIndicator(
-                value: attachment.progress > 0 ? attachment.progress : null,
-                minHeight: 4,
-                backgroundColor: VolnaColors.surfaceSoft,
-                color: VolnaColors.aqua,
-              ),
-            ),
-          ] else ...[
+            _uploadProgressLine(attachment),
+          ] else if (path != null) ...[
             const SizedBox(height: 6),
             Align(
               alignment: Alignment.centerRight,
@@ -3254,9 +3719,15 @@ class _FileAttachmentCard extends StatelessWidget {
 }
 
 class _VoiceAttachmentPlayer extends StatefulWidget {
-  const _VoiceAttachmentPlayer({required this.attachment});
+  const _VoiceAttachmentPlayer({
+    required this.attachment,
+    required this.status,
+    this.onCancel,
+  });
 
   final _ChatAttachment attachment;
+  final String? status;
+  final VoidCallback? onCancel;
 
   @override
   State<_VoiceAttachmentPlayer> createState() => _VoiceAttachmentPlayerState();
@@ -3304,7 +3775,12 @@ class _VoiceAttachmentPlayerState extends State<_VoiceAttachmentPlayer> {
   @override
   Widget build(BuildContext context) {
     final attachment = widget.attachment;
-    final ready = attachment.complete && attachment.path != null;
+    if (attachment.cancelled) return _cancelledAttachmentCard(attachment);
+    final path = attachment.path;
+    if (path == null) {
+      return _attachmentProgress(attachment, 'Загрузка голосового…');
+    }
+    final sending = widget.status == 'sending';
     return Container(
       width: 250,
       padding: const EdgeInsets.fromLTRB(8, 8, 10, 8),
@@ -3313,71 +3789,75 @@ class _VoiceAttachmentPlayerState extends State<_VoiceAttachmentPlayer> {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: VolnaColors.strokeSoft),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(
-            width: 40,
-            height: 40,
-            child: ready
-                ? Material(
-                    color: VolnaColors.aqua.withValues(alpha: 0.16),
-                    shape: const CircleBorder(),
-                    child: IconButton(
-                      padding: EdgeInsets.zero,
-                      tooltip: _playing ? 'Остановить' : 'Слушать',
-                      onPressed: _toggle,
-                      icon: Icon(
-                        _playing
-                            ? Icons.stop_rounded
-                            : Icons.play_arrow_rounded,
-                        color: VolnaColors.aquaBright,
-                        size: 23,
+          Row(
+            children: [
+              SizedBox(
+                width: 40,
+                height: 40,
+                child: Material(
+                  color: VolnaColors.aqua.withValues(alpha: 0.16),
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    tooltip: _playing ? 'Остановить' : 'Слушать',
+                    onPressed: _toggle,
+                    icon: Icon(
+                      _playing
+                          ? Icons.stop_rounded
+                          : Icons.play_arrow_rounded,
+                      color: VolnaColors.aquaBright,
+                      size: 23,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Голосовое сообщение',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: VolnaColors.text,
                       ),
                     ),
-                  )
-                : const Padding(
-                    padding: EdgeInsets.all(10),
-                    child: CircularProgressIndicator(strokeWidth: 2.2),
-                  ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Голосовое сообщение',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: VolnaColors.text,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  ready
-                      ? (attachment.durationMs > 0
+                    const SizedBox(height: 2),
+                    Text(
+                      attachment.durationMs > 0
                           ? formatDuration(attachment.durationMs)
-                          : formatBytes(attachment.size))
-                      : 'Загрузка… ${attachment.received}/${attachment.chunks}',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: VolnaColors.textFaint,
-                  ),
+                          : formatBytes(attachment.size),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: VolnaColors.textFaint,
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              if (sending) ...[
+                const SizedBox(width: 4),
+                _cancelUploadButton(widget.onCancel),
               ],
-            ),
+            ],
           ),
-          if (!ready)
-            SizedBox(
-              width: 44,
-              child: LinearProgressIndicator(
-                value: attachment.progress > 0 ? attachment.progress : null,
-                minHeight: 4,
-                backgroundColor: VolnaColors.surfaceSoft,
-                color: VolnaColors.aqua,
+          if (sending) ...[
+            const SizedBox(height: 8),
+            _uploadProgressLine(attachment),
+            const SizedBox(height: 3),
+            Text(
+              'Отправка… ${(attachment.progress * 100).round()}%',
+              style: const TextStyle(
+                fontSize: 10.5,
+                color: VolnaColors.textFaint,
               ),
             ),
+          ],
         ],
       ),
     );
@@ -3563,17 +4043,20 @@ class _Member {
     required this.id,
     required this.nickname,
     required this.isOwner,
+    this.isAdmin = false,
   });
 
   final String id;
   final String nickname;
   final bool isOwner;
+  final bool isAdmin;
 
   factory _Member.fromJson(Map<String, dynamic> json) {
     return _Member(
       id: json['id'] as String? ?? '',
       nickname: json['nickname'] as String? ?? '',
       isOwner: json['is_owner'] as bool? ?? false,
+      isAdmin: json['is_admin'] as bool? ?? false,
     );
   }
 }
@@ -3607,6 +4090,7 @@ class _ChatAttachment {
     required this.size,
     required this.durationMs,
     required this.complete,
+    required this.cancelled,
     required this.path,
     required this.received,
     required this.chunks,
@@ -3619,6 +4103,7 @@ class _ChatAttachment {
   final int size;
   final int durationMs;
   final bool complete;
+  final bool cancelled;
   final String? path;
   final int received;
   final int chunks;
@@ -3635,6 +4120,7 @@ class _ChatAttachment {
       size: _asInt(json['size']),
       durationMs: _asInt(json['duration_ms']),
       complete: json['complete'] as bool? ?? false,
+      cancelled: json['cancelled'] as bool? ?? false,
       path: json['path'] as String?,
       received: _asInt(json['received']),
       chunks: _asInt(json['chunks'], 1),
@@ -3644,24 +4130,29 @@ class _ChatAttachment {
 
 class _ChatMessage {
   const _ChatMessage({
+    this.id = '',
     required this.senderId,
     required this.nickname,
     required this.text,
     required this.sentAtMs,
     required this.mine,
     this.attachment,
+    this.status,
   });
 
+  final String id;
   final String senderId;
   final String nickname;
   final String text;
   final int sentAtMs;
   final bool mine;
   final _ChatAttachment? attachment;
+  final String? status;
 
   factory _ChatMessage.fromJson(Map<String, dynamic> json) {
     final rawAttachment = json['attachment'];
     return _ChatMessage(
+      id: json['id'] as String? ?? '',
       senderId: json['sender_id'] as String? ?? '',
       nickname: json['nickname'] as String? ?? '',
       text: json['text'] as String? ?? '',
@@ -3670,6 +4161,7 @@ class _ChatMessage {
       attachment: rawAttachment is Map<String, dynamic>
           ? _ChatAttachment.fromJson(rawAttachment)
           : null,
+      status: json['status'] as String?,
     );
   }
 }

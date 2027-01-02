@@ -157,6 +157,26 @@ let api_duration_ms = <u64>::sse_decode(&mut deserializer);deserializer.end(); m
                          let output_ok = crate::api::chat::chat_send_attachment(api_kind, api_name, api_mime, api_data, api_duration_ms).await?;   Ok(output_ok)
                     })().await)
                 } })
+            }fn wire__crate__api__chat__chat_cancel_attachment_impl(port_: flutter_rust_bridge::for_generated::MessagePort,ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32)  {
+                FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec,_,_,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "chat_cancel_attachment", port: Some(port_), mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal }, move || { 
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_upload_id = <String>::sse_decode(&mut deserializer);deserializer.end(); move |context| async move {
+                    transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>((move || async move {
+                         let output_ok = crate::api::chat::chat_cancel_attachment(api_upload_id).await?;   Ok(output_ok)
+                    })().await)
+                } })
+            }fn wire__crate__api__chat__chat_room_action_impl(port_: flutter_rust_bridge::for_generated::MessagePort,ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32)  {
+                FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec,_,_,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "chat_room_action", port: Some(port_), mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal }, move || { 
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_action = <String>::sse_decode(&mut deserializer);
+let api_target = <String>::sse_decode(&mut deserializer);
+let api_flag = <bool>::sse_decode(&mut deserializer);deserializer.end(); move |context| async move {
+                    transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>((move || async move {
+                         let output_ok = crate::api::chat::chat_room_action(api_action, api_target, api_flag).await?;   Ok(output_ok)
+                    })().await)
+                } })
             }fn wire__crate__api__chat__init_app_impl(port_: flutter_rust_bridge::for_generated::MessagePort,ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32)  {
                 FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec,_,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "init_app", port: Some(port_), mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal }, move || { 
             let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
@@ -245,6 +265,8 @@ let api_duration_ms = <u64>::sse_decode(&mut deserializer);deserializer.end(); m
 10 => wire__crate__api__chat__chat_send_text_impl(port, ptr, rust_vec_len, data_len),
 11 => wire__crate__api__chat__init_app_impl(port, ptr, rust_vec_len, data_len),
 12 => wire__crate__api__chat__chat_send_attachment_impl(port, ptr, rust_vec_len, data_len),
+13 => wire__crate__api__chat__chat_cancel_attachment_impl(port, ptr, rust_vec_len, data_len),
+14 => wire__crate__api__chat__chat_room_action_impl(port, ptr, rust_vec_len, data_len),
                         _ => unreachable!(),
                     }
                 }

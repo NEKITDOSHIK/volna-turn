@@ -24,6 +24,9 @@ pub enum SignalPayload {
         pubkey: String,
         relay_addr: String,
         sent_at_ms: u64,
+        /// Persistent per-device key bound to the nickname in this room.
+        #[serde(default)]
+        member_key: String,
     },
     JoinApproved {
         v: u8,
@@ -46,6 +49,27 @@ pub enum SignalPayload {
         v: u8,
         instance_id: String,
     },
+    /// New hub owner announces itself after an ownership transfer.
+    HubOffer {
+        v: u8,
+        owner_id: String,
+        owner_nickname: String,
+        owner_instance_id: String,
+    },
+    /// A guest connects to the new hub with a freshly allocated TURN relay.
+    HubJoin {
+        v: u8,
+        guest_id: String,
+        instance_id: String,
+        nickname: String,
+        relay_addr: String,
+    },
+    /// The new hub allocated its relay and bound the guest's relay.
+    HubReady {
+        v: u8,
+        guest_id: String,
+        owner_relay_addr: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,6 +90,8 @@ pub enum LinkMessage {
         owner_nickname: String,
         roster: Vec<RosterEntry>,
         known_names: BTreeMap<String, String>,
+        #[serde(default)]
+        admins: Vec<String>,
     },
     History {
         v: u8,
@@ -75,15 +101,37 @@ pub enum LinkMessage {
     Roster {
         v: u8,
         roster: Vec<RosterEntry>,
+        #[serde(default)]
+        admins: Vec<String>,
     },
     Chat {
         v: u8,
         frame: String,
     },
+    AdminAction {
+        v: u8,
+        action: AdminAction,
+    },
+    /// Old owner hands the room over to another participant (new hub).
+    Takeover {
+        v: u8,
+        new_owner_nickname: String,
+        members: Vec<RosterEntry>,
+        admins: Vec<String>,
+        banned: Vec<String>,
+        known_names: BTreeMap<String, String>,
+        nickname_owners: BTreeMap<String, String>,
+    },
     Bye {
         v: u8,
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum AdminAction {
+    RemoveMember { member_id: String, ban: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +141,12 @@ pub struct ChatPayload {
     /// Present for attachment chunk frames (text is empty then).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<AttachmentChunk>,
+    /// Attachment id that the sender cancelled during upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_cancel: Option<String>,
+    /// Message ids deleted for everyone by this control frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,6 +248,7 @@ mod tests {
             pubkey: "00".into(),
             relay_addr: "203.0.113.5:5000".into(),
             sent_at_ms: 1,
+            member_key: "key".into(),
         };
         let json = serde_json::to_vec(&payload).unwrap();
         let parsed: SignalPayload = serde_json::from_slice(&json).unwrap();

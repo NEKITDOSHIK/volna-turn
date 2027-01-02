@@ -58,12 +58,30 @@ pub enum Command {
         duration_ms: u64,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    CancelUpload {
+        upload_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    RoomAction {
+        action: String,
+        target: String,
+        flag: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Disconnect {
         reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
 pub enum Event {
+    /// One chunk of an outgoing attachment is ready to be sealed, stored and
+    /// relayed by the director.
+    UploadChunk {
+        generation: u64,
+        upload_id: String,
+        chunk: super::protocol::AttachmentChunk,
+        sent_at_ms: u64,
+    },
     /// Owner preparation finished (VK call joined, signaling connected,
     /// local store persisted).
     OwnerPrepared {
@@ -101,6 +119,25 @@ pub enum Event {
         generation: u64,
         reason: String,
     },
+    SignalingReconnected {
+        generation: u64,
+        result: Result<SignalHandle, String>,
+    },
+    /// Guest allocated a new relay while migrating to a new hub owner.
+    HubAllocated {
+        generation: u64,
+        result: Result<(Arc<TurnAllocation>, SocketAddr), String>,
+    },
+    /// New hub owner allocated its relay for a migrating guest and bound it.
+    HubLinkReady {
+        generation: u64,
+        guest_id: String,
+        instance_id: String,
+        nickname: String,
+        link: LinkHandle,
+        owner_relay_addr: SocketAddr,
+        guest_relay_addr: SocketAddr,
+    },
     /// One complete application message arrived over a reliable link.
     LinkMessage {
         generation: u64,
@@ -124,6 +161,7 @@ pub struct OwnerPrepared {
 }
 
 pub struct GuestPrepared {
+    pub call: CallJoin,
     pub link: RoomLink,
     pub password_key: [u8; 32],
     pub instance_id: String,
@@ -146,6 +184,8 @@ pub struct ApprovedReady {
     pub guest_id: String,
     pub instance_id: String,
     pub nickname: String,
+    pub member_key: String,
+    pub guest_relay_addr: SocketAddr,
     pub link: LinkHandle,
     /// The sealed `JoinApproved` blob; resent if the guest repeats its
     /// request (the first one may have been lost in VK signaling).

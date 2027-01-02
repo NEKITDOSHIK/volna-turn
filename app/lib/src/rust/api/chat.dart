@@ -62,6 +62,19 @@ Future<void> chatSendAttachment({
   durationMs: durationMs,
 );
 
+Future<void> chatCancelAttachment({required String uploadId}) =>
+    RustLib.instance.api.crateApiChatChatCancelAttachment(uploadId: uploadId);
+
+Future<void> chatRoomAction({
+  required String action,
+  required String target,
+  required bool flag,
+}) => RustLib.instance.api.crateApiChatChatRoomAction(
+  action: action,
+  target: target,
+  flag: flag,
+);
+
 Future<void> chatDisconnect() =>
     RustLib.instance.api.crateApiChatChatDisconnect();
 

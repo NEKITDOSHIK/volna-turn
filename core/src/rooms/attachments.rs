@@ -27,6 +27,9 @@ pub struct AttachmentState {
     pub meta: AttachmentMeta,
     pub received: BTreeSet<u32>,
     pub complete: bool,
+    /// Sender-side: the full decrypted file is already stored locally.
+    pub local_ready: bool,
+    pub cancelled: bool,
 }
 
 impl AttachmentState {
@@ -35,6 +38,8 @@ impl AttachmentState {
             meta,
             received: BTreeSet::new(),
             complete: false,
+            local_ready: false,
+            cancelled: false,
         }
     }
 
@@ -230,6 +235,9 @@ pub fn accept_chunk(
         if state.meta != meta {
             bail!("метаданные вложения не совпадают");
         }
+        if state.cancelled {
+            bail!("вложение отменено отправителем");
+        }
         if state.complete || state.received.contains(&chunk.chunk_index) {
             return Ok((meta, false));
         }
@@ -245,6 +253,22 @@ pub fn accept_chunk(
         state.complete = true;
     }
     Ok((meta, complete_now))
+}
+
+/// Mark an attachment as cancelled and remove its partial local file.
+pub fn cancel_attachment(room_id: &str, states: &mut HashMap<String, AttachmentState>, id: &str) -> bool {
+    let Some(state) = states.get_mut(id) else {
+        return false;
+    };
+    if state.cancelled || state.complete {
+        return false;
+    }
+    state.cancelled = true;
+    state.local_ready = false;
+    if let Ok(path) = media_path(room_id, &state.meta) {
+        let _ = std::fs::remove_file(path);
+    }
+    true
 }
 
 #[cfg(test)]

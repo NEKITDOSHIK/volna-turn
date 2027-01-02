@@ -122,6 +122,14 @@ abstract class RustLibApi extends BaseApi {
     required BigInt durationMs,
   });
 
+  Future<void> crateApiChatChatCancelAttachment({required String uploadId});
+
+  Future<void> crateApiChatChatRoomAction({
+    required String action,
+    required String target,
+    required bool flag,
+  });
+
   Future<void> crateApiChatInitApp();
 }
 
@@ -477,6 +485,74 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "chat_send_attachment",
         argNames: ["kind", "name", "mime", "data", "durationMs"],
+      );
+
+  @override
+  Future<void> crateApiChatChatCancelAttachment({required String uploadId}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(uploadId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiChatChatCancelAttachmentConstMeta,
+        argValues: [uploadId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiChatChatCancelAttachmentConstMeta =>
+      const TaskConstMeta(
+        debugName: "chat_cancel_attachment",
+        argNames: ["uploadId"],
+      );
+
+  @override
+  Future<void> crateApiChatChatRoomAction({
+    required String action,
+    required String target,
+    required bool flag,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(action, serializer);
+          sse_encode_String(target, serializer);
+          sse_encode_bool(flag, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 14,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiChatChatRoomActionConstMeta,
+        argValues: [action, target, flag],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiChatChatRoomActionConstMeta =>
+      const TaskConstMeta(
+        debugName: "chat_room_action",
+        argNames: ["action", "target", "flag"],
       );
 
   @override

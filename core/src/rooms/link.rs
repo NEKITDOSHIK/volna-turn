@@ -41,7 +41,7 @@ const MAX_RTO: Duration = Duration::from_millis(2000);
 const ACK_DELAY: Duration = Duration::from_millis(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(4000);
 /// A link with no valid incoming datagram for this long is considered dead.
-pub const LINK_DEAD_AFTER: Duration = Duration::from_millis(20000);
+pub const LINK_DEAD_AFTER: Duration = Duration::from_millis(45000);
 const LINK_AAD: &[u8] = b"volna:link:v1";
 
 struct TxSegment {

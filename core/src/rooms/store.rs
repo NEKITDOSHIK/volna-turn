@@ -49,6 +49,18 @@ pub struct StoredFile {
     /// marked as "mine" after leaving and rejoining.
     #[serde(default)]
     pub own_ids: Vec<String>,
+    /// Member ids with administrator rights (appointed by the owner).
+    #[serde(default)]
+    pub admins: Vec<String>,
+    /// Nicknames banned from the room (case-insensitive).
+    #[serde(default)]
+    pub banned: Vec<String>,
+    /// Persistent device identity for guest nickname ownership checks.
+    #[serde(default)]
+    pub member_key: String,
+    /// Reserved nicknames: normalized nickname -> owning device member_key.
+    #[serde(default)]
+    pub nickname_owners: BTreeMap<String, String>,
 }
 
 impl StoredFile {
@@ -255,6 +267,68 @@ impl LocalStore {
     }
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct RoomIdentity {
+    #[serde(default)]
+    member_key: String,
+    #[serde(default)]
+    own_ids: Vec<String>,
+}
+
+fn identities_path() -> PathBuf {
+    base_dir().join(".room_identities.json")
+}
+
+fn read_identities() -> BTreeMap<String, RoomIdentity> {
+    std::fs::read(identities_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Remember the device identity (member_key + former member ids) for a room
+/// outside the room directory, so deleting the saved room still lets this
+/// device recognise its own messages after rejoining.
+pub fn remember_room_identity(room_id: &str, member_key: &str, own_ids: &[String]) {
+    if room_id.is_empty() {
+        return;
+    }
+    let mut map = read_identities();
+    let entry = map.entry(room_id.to_owned()).or_default();
+    if !member_key.trim().is_empty() {
+        entry.member_key = member_key.trim().to_owned();
+    }
+    for id in own_ids {
+        if !id.is_empty() && !entry.own_ids.iter().any(|known| known == id) {
+            if entry.own_ids.len() >= 64 {
+                entry.own_ids.remove(0);
+            }
+            entry.own_ids.push(id.clone());
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = atomic_write(&identities_path(), &bytes);
+    }
+}
+
+pub fn load_room_identity(room_id: &str) -> Option<(String, Vec<String>)> {
+    let map = read_identities();
+    map.get(room_id)
+        .map(|entry| (entry.member_key.clone(), entry.own_ids.clone()))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", super::crypto::random_hex(4)));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    })
+}
+
 /// Remove every local file of a room.
 pub fn delete_room_dir(room_id: &str) -> Result<()> {
     let dir = room_dir(room_id);
@@ -316,6 +390,10 @@ mod tests {
             known_names: BTreeMap::from([("owner-1".to_owned(), "Алиса".to_owned())]),
             history: vec!["AAAA".into()],
             own_ids: Vec::new(),
+            admins: Vec::new(),
+            banned: Vec::new(),
+            member_key: String::new(),
+            nickname_owners: BTreeMap::new(),
         }
     }
 

@@ -94,6 +94,63 @@ VK-звонков — те же узлы, которые VK использует
 > Совет: выбирайте для комнаты достаточно надёжный пароль — он защищает
 > локальную копию переписки и сигнальные сообщения при входе.
 
+## Сборка из исходников
+
+Нужны Flutter SDK 3.50.4 (Dart 3.12+) и Rust 1.97+, а также зависимости
+выбранной платформы. Rust-ядро (`core/`) собирается Cargokit автоматически
+при сборке приложения.
+
+### Windows
+
+Нужна Visual Studio 2022 с рабочей нагрузкой C++.
+
+```cmd
+cd app
+flutter pub get
+flutter build windows --release
+```
+
+Готовое приложение: `app\build\windows\x64\runner\Release\volna.exe`.
+
+### Android
+
+Нужны Android SDK (compileSdk 36, NDK 28.2.13676358) и JDK 17.
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cd app
+flutter pub get
+flutter build apk --release
+```
+
+APK: `app/build/app/outputs/flutter-apk/app-release.apk`. Он подписан
+debug-ключом для прямой установки; для публикации в Google Play нужен свой
+release-keystore.
+
+### iOS (на macOS)
+
+Нужны Xcode 16+, CocoaPods и CMake.
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+cd app
+flutter pub get
+flutter build ios --release --no-codesign   # сборка без подписи
+flutter build ipa --release                 # IPA с подписью
+```
+
+### Тесты
+
+```cmd
+cd core
+cargo test --lib
+```
+
+```cmd
+cd app
+flutter test
+```
+
 ## Где хранятся данные
 
 - **Windows:** `%LOCALAPPDATA%\Volna\chat\<id комнаты>\room.enc`.
