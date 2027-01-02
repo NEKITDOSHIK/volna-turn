@@ -26,7 +26,8 @@ dependencies:
   mobile_scanner: ^7.5.1
   flutter_webrtc: ^1.8.0
   local_notifier: ^0.1.6
-  fc_native_video_thumbnail: ^4.0.0
+  fc_native_video_thumbnail:
+    path: vendor/fc_native_video_thumbnail
   gal: ^3.0.2
 
 dev_dependencies:
