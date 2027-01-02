@@ -1,0 +1,52 @@
+// The Android Gradle Plugin builds the native code with the Android NDK.
+// Cargokit drives cargo and places the resulting .so files into jniLibs.
+
+group = "ru.volna.volna.rust_bridge"
+version = "1.0"
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath("com.android.tools.build:gradle:8.12.0")
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: "com.android.library"
+
+android {
+    namespace = "ru.volna.volna.rust_bridge"
+
+    // Matches the app module (Flutter 3.50 / compileSdk 36).
+    compileSdk = 36
+
+    // Use the NDK version declared in android/app/build.gradle.kts.
+    ndkVersion = android.ndkVersion
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        minSdk = 24
+    }
+}
+
+apply from: "../cargokit/gradle/plugin.gradle"
+
+cargokit {
+    // Relative to app/rust_builder/android -> app/rust.
+    manifestDir = "../../rust"
+    libname = "rust_lib_frontend"
+}

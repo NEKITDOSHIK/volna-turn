@@ -66,11 +66,13 @@ windows/flutter/ephemeral/
 x64/
 x86/
 ARM64/
-Debug/
-Release/
+# Visual Studio per-configuration outputs (do not hide Android's src/debug).
+app/windows/**/Debug/
+app/windows/**/Release/
+!app/android/app/src/debug/
 
 # Vendored plugins are stored in the repository.
-!frontend/vendor/**
+!app/vendor/**
 
 # Rust / Cargo / Flutter Rust Bridge
 **/target/
@@ -94,7 +96,7 @@ __pycache__/
 *.pyc
 
 # Additional centralized ignores
-frontend/rust_builder/pubspec.lock
+app/rust_builder/pubspec.lock
 *.[Cc]ache
 !*.[Cc]ache/
 dist/

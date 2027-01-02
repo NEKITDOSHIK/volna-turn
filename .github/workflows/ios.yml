@@ -1,17 +1,17 @@
-name: Build & Release (Windows + iOS)
+name: Build & Release (Windows + iOS + Android)
 
-# Запуск вручную: Actions → Build & Release (Windows + iOS) → Run workflow.
-# Собирается на push в main/master (если менялись frontend, backend или
+# Запуск вручную: Actions → Build & Release (Windows + iOS + Android) → Run workflow.
+# Собирается на push в main/master (если менялись app, core или
 # workflow) и на push тега v* — тогда создаётся/обновляется GitHub Release
-# с volna-windows-x64.zip и volna-ios-unsigned.ipa.
+# с volna-windows-x64.zip, volna-ios-unsigned.ipa и volna-android.apk.
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
     tags: ['v*']
     paths:
-      - 'frontend/**'
-      - 'backend/**'
+      - 'app/**'
+      - 'core/**'
       - '.github/workflows/ios.yml'
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ hashFiles('frontend/rust/Cargo.lock', 'backend/Cargo.lock', 'frontend/rust/Cargo.toml', 'backend/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('app/rust/Cargo.lock', 'core/Cargo.lock', 'app/rust/Cargo.toml', 'core/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
@@ -58,15 +58,15 @@ jobs:
           nasm -v
 
       - name: Flutter pub get
-        working-directory: frontend
+        working-directory: app
         run: flutter pub get
 
       - name: Build Windows (release)
-        working-directory: frontend
+        working-directory: app
         run: flutter build windows --release
 
       - name: Package Windows zip
-        working-directory: frontend
+        working-directory: app
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -81,7 +81,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: volna-windows-x64
-          path: frontend/build/volna-windows-x64.zip
+          path: app/build/volna-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -114,7 +114,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-ios-${{ hashFiles('frontend/rust/Cargo.lock', 'backend/Cargo.lock', 'frontend/rust/Cargo.toml', 'backend/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-ios-${{ hashFiles('app/rust/Cargo.lock', 'core/Cargo.lock', 'app/rust/Cargo.toml', 'core/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-ios-
 
@@ -124,15 +124,15 @@ jobs:
           command -v pod >/dev/null || brew install cocoapods
 
       - name: Flutter pub get
-        working-directory: frontend
+        working-directory: app
         run: flutter pub get
 
       - name: Build iOS (release, unsigned)
-        working-directory: frontend
+        working-directory: app
         run: flutter build ios --release --no-codesign
 
       - name: Package unsigned IPA
-        working-directory: frontend
+        working-directory: app
         run: |
           set -euo pipefail
           APP="build/ios/iphoneos/Runner.app"
@@ -147,13 +147,87 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: volna-ios-unsigned-ipa
-          path: frontend/build/ios/volna-ios-unsigned.ipa
+          path: app/build/ios/volna-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+
+      - name: Install Rust with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-android-${{ hashFiles('app/rust/Cargo.lock', 'core/Cargo.lock', 'app/rust/Cargo.toml', 'core/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-
+
+      - name: Ensure Android NDK and accept licenses
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            if [ ! -f "$SDK/ndk/28.2.13676358/package.xml" ]; then
+              yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" >/dev/null 2>&1 || true
+            fi
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+      - name: Flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build Android APK (release)
+        working-directory: app
+        run: flutter build apk --release
+
+      - name: Package Android APK
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$APK"
+          cp "$APK" build/volna-android.apk
+          ls -lh build/volna-android.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: volna-android-apk
+          path: app/build/volna-android.apk
           if-no-files-found: error
           retention-days: 30
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-ios]
+    needs: [build-windows, build-ios, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -172,18 +246,20 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           ls -lh dist
           NOTES="$(cat <<'EOF'
-          Волна — сборка для Windows и iOS.
+          Волна — сборка для Windows, iOS и Android.
 
           Без входа в VK: звонок создаётся и открывается через гостевой доступ VK Teams, аккаунт VK не нужен.
 
           Windows: распакуйте volna-windows-x64.zip и запустите volna.exe (рядом должны лежать DLL и папка data).
           iOS: неподписанный volna-ios-unsigned.ipa — подпишите своим Apple ID через Sideloadly/AltStore и установите на iPhone.
+          Android: volna-android.apk — установите на телефон (разрешите установку из неизвестных источников).
 
           Собрано автоматически в GitHub Actions (Flutter 3.50.4 + Rust volna-core).
           EOF
           )"
+          ASSETS="dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa dist/volna-android.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --clobber
+            gh release upload "$TAG" $ASSETS --clobber
           else
-            gh release create "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --title "Волна $TAG" --notes "$NOTES" --prerelease
+            gh release create "$TAG" $ASSETS --title "Волна $TAG" --notes "$NOTES" --prerelease
           fi
