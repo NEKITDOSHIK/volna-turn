@@ -1,22 +1,90 @@
-name: iOS build (unsigned IPA)
+name: Build & Release (Windows + iOS)
 
-# Запуск вручную: вкладка Actions → iOS build (unsigned IPA) → Run workflow.
-# Также собирается при push в main/master, если менялись frontend, backend
-# или сам workflow.
+# Запуск вручную: Actions → Build & Release (Windows + iOS) → Run workflow.
+# Собирается на push в main/master (если менялись frontend, backend или
+# workflow) и на push тега v* — тогда создаётся/обновляется GitHub Release
+# с volna-windows-x64.zip и volna-ios-unsigned.ipa.
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
+    tags: ['v*']
     paths:
       - 'frontend/**'
       - 'backend/**'
       - '.github/workflows/ios.yml'
 
+permissions:
+  contents: write
+
 concurrency:
-  group: ios-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('frontend/rust/Cargo.lock', 'backend/Cargo.lock', 'frontend/rust/Cargo.toml', 'backend/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Ensure CMake and NASM
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { choco install cmake -y --no-progress }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm -y --no-progress }
+          cmake --version
+          nasm -v
+
+      - name: Flutter pub get
+        working-directory: frontend
+        run: flutter pub get
+
+      - name: Build Windows (release)
+        working-directory: frontend
+        run: flutter build windows --release
+
+      - name: Package Windows zip
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = 'build/windows/x64/runner/Release'
+          if (-not (Test-Path "$src/volna.exe")) { throw 'volna.exe not found' }
+          $dst = 'build/volna-windows-x64.zip'
+          if (Test-Path $dst) { Remove-Item $dst -Force }
+          Compress-Archive -Path "$src/*" -DestinationPath $dst -CompressionLevel Optimal
+          Get-Item $dst | Select-Object Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: volna-windows-x64
+          path: frontend/build/volna-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
   build-ios:
     runs-on: macos-latest
     timeout-minutes: 120
@@ -82,3 +150,38 @@ jobs:
           path: frontend/build/ios/volna-ios-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ls -lh dist
+          NOTES="$(cat <<'EOF'
+          Волна — сборка для Windows и iOS.
+
+          Windows: распакуйте volna-windows-x64.zip и запустите volna.exe (рядом должны лежать DLL и папка data).
+          iOS: неподписанный volna-ios-unsigned.ipa — подпишите своим Apple ID через Sideloadly/AltStore и установите на iPhone.
+
+          Собрано автоматически в GitHub Actions (Flutter 3.50.4 + Rust volna-core).
+          EOF
+          )"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --clobber
+          else
+            gh release create "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --title "Волна $TAG" --notes "$NOTES"
+          fi

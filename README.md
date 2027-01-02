@@ -100,18 +100,29 @@ flutter build ipa --release
 > Проверка сборки iOS на Windows невозможна; инструкция рассчитана на
 > выполнение на Mac с Xcode.
 
-#### Сборка без Mac: GitHub Actions
+#### Сборка и релизы через GitHub Actions
 
-В репозитории есть workflow `.github/workflows/ios.yml`: он запускает
-macOS-раннер GitHub, собирает неподписанный `volna-ios-unsigned.ipa` и
-прикладывает его к запуску как артефакт `volna-ios-unsigned-ipa`.
+В репозитории есть workflow `.github/workflows/ios.yml` (**Build & Release
+(Windows + iOS)**). Он собирает обе платформы:
 
-1. Запушьте проект в свой репозиторий на GitHub (для публичного репозитория
-   macOS-раннеры бесплатны; у приватного расходуются минуты с множителем ×10).
-2. Вкладка **Actions** → **iOS build (unsigned IPA)** → **Run workflow**.
-3. После окончания скачайте артефакт `volna-ios-unsigned-ipa` и распакуйте
-   zip — внутри `volna-ios-unsigned.ipa`.
-4. Установка на iPhone с Windows: подключите iPhone по кабелю, установите
+- `volna-windows-x64.zip` — готовая Windows-сборка (`volna.exe` с DLL и `data`);
+- `volna-ios-unsigned.ipa` — неподписанный IPA для iPhone/iPad (iOS 15+).
+
+Артефакты обоих запусков доступны на вкладке **Actions** после завершения
+сборки. Для создания релиза достаточно запушить тег вида `v1.0.0` — workflow
+соберёт Windows и iOS и создаст (или обновит) GitHub Release `Волна v1.0.0`
+с обоими файлами в разделе **Releases**:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Для создания релиза у workflow должно быть право записи: в репозитории
+**Settings → Actions → General → Workflow permissions** включите
+**Read and write permissions** (если релиз не создался из-за `403`).
+
+Установка на iPhone с Windows: подключите iPhone по кабелю, установите
    [Sideloadly](https://sideloadly.io/) и выберите скачанный `.ipa`. Sideloadly
    подпишет его вашим Apple ID (для бесплатного аккаунта приложение работает
    7 дней, затем нужно переподписать). На iPhone понадобится включить режим
