@@ -90,6 +90,50 @@ pub enum LinkMessage {
 pub struct ChatPayload {
     pub text: String,
     pub sent_at_ms: u64,
+    /// Present for attachment chunk frames (text is empty then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentChunk>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub chunk_count: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentChunk {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub chunk_index: u32,
+    pub chunk_count: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Base64 of raw plaintext bytes; the whole chunk frame is sealed by MGS1.
+    pub data: String,
+}
+
+impl AttachmentChunk {
+    pub fn meta(&self) -> AttachmentMeta {
+        AttachmentMeta {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            name: self.name.clone(),
+            mime: self.mime.clone(),
+            size: self.size,
+            chunk_count: self.chunk_count,
+            duration_ms: self.duration_ms,
+        }
+    }
 }
 
 /// AAD binding a wrapped room key to this room, joiner instance and approved

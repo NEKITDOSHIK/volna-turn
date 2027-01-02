@@ -80,6 +80,8 @@ pub struct OwnerJob {
     pub owner_id: String,
     pub owner_instance_id: String,
     pub room_key: [u8; 32],
+    /// Saved encrypted room data when the owner reopens an existing room.
+    pub existing_file: Option<StoredFile>,
 }
 
 pub async fn run_prepare_owner(job: OwnerJob, tx: mpsc::UnboundedSender<Message>) {
@@ -163,19 +165,35 @@ async fn prepare_owner_inner(
     let nickname = job.nickname.clone();
     let owner_id = job.owner_id.clone();
     let room_key_hex = hex::encode(job.room_key);
+    let existing_file = job.existing_file.clone();
     let (password_key, store) = tokio::task::spawn_blocking(move || -> Result<([u8; 32], LocalStore)> {
         let password_key = derive_password_key(&password, &room_id, PASSWORD_ITERATIONS);
-        let data = StoredFile {
-            version: 1,
-            room_id,
-            link: link_text,
-            role: Role::Owner,
-            member_id: owner_id.clone(),
-            nickname: nickname.clone(),
-            owner_id: owner_id.clone(),
-            room_key: room_key_hex,
-            known_names: BTreeMap::from([(owner_id, nickname)]),
-            history: Vec::new(),
+        let data = match existing_file {
+            Some(mut data) => {
+                // Reopening a saved owner room: keep the room key, history
+                // and known names, refresh only the mutable profile fields.
+                data.room_id = room_id;
+                data.link = link_text;
+                data.member_id = owner_id.clone();
+                data.owner_id = owner_id.clone();
+                data.nickname = nickname.clone();
+                data.room_key = room_key_hex;
+                data.known_names.insert(owner_id, nickname);
+                data
+            }
+            None => StoredFile {
+                version: 1,
+                room_id,
+                link: link_text,
+                role: Role::Owner,
+                member_id: owner_id.clone(),
+                nickname: nickname.clone(),
+                owner_id: owner_id.clone(),
+                room_key: room_key_hex,
+                known_names: BTreeMap::from([(owner_id, nickname)]),
+                history: Vec::new(),
+                own_ids: Vec::new(),
+            },
         };
         // Persisting happens in the director only once the prepared room is
         // actually adopted, so a cancelled/failed creation never leaves room
@@ -205,6 +223,8 @@ pub struct GuestJob {
     pub nickname: String,
     pub password: String,
     pub instance_id: String,
+    /// Saved encrypted room data when a guest re-enters a saved room.
+    pub previous_file: Option<StoredFile>,
 }
 
 pub async fn run_prepare_guest(job: GuestJob, tx: mpsc::UnboundedSender<Message>) {
@@ -240,15 +260,33 @@ async fn prepare_guest_inner(
     let room_id = link.room_id.clone();
     let link_text = link.link.clone();
     let nickname = job.nickname.clone();
+    let previous_file = job.previous_file.clone();
     let (password_key, keys, store) =
         tokio::task::spawn_blocking(move || -> Result<([u8; 32], KeyPair, LocalStore)> {
             let password_key = derive_password_key(&password, &room_id, PASSWORD_ITERATIONS);
             let keys = KeyPair::generate();
             // Skeleton only: not written to disk until the owner approves the
-            // join and sends Welcome with the room key.
-            let store = LocalStore::create(
-                &password,
-                StoredFile {
+            // join and sends Welcome with the room key. When re-entering a
+            // saved room, keep old member ids and local history so our own
+            // messages stay "mine" after the owner assigns a new guest id.
+            let data = match previous_file {
+                Some(mut previous) => {
+                    previous.mark_own(&previous.member_id.clone());
+                    StoredFile {
+                        version: 1,
+                        room_id,
+                        link: link_text,
+                        role: Role::Guest,
+                        member_id: String::new(),
+                        nickname,
+                        owner_id: previous.owner_id,
+                        room_key: previous.room_key,
+                        known_names: previous.known_names,
+                        history: previous.history,
+                        own_ids: previous.own_ids,
+                    }
+                }
+                None => StoredFile {
                     version: 1,
                     room_id,
                     link: link_text,
@@ -259,8 +297,10 @@ async fn prepare_guest_inner(
                     room_key: String::new(),
                     known_names: BTreeMap::new(),
                     history: Vec::new(),
+                    own_ids: Vec::new(),
                 },
-            );
+            };
+            let store = LocalStore::create(&password, data);
             Ok((password_key, keys, store))
         })
         .await

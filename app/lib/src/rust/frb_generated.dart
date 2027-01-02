@@ -114,6 +114,14 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiChatChatSendText({required String text});
 
+  Future<void> crateApiChatChatSendAttachment({
+    required String kind,
+    required String name,
+    required String mime,
+    required Uint8List data,
+    required BigInt durationMs,
+  });
+
   Future<void> crateApiChatInitApp();
 }
 
@@ -429,6 +437,47 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiChatChatSendTextConstMeta =>
       const TaskConstMeta(debugName: "chat_send_text", argNames: ["text"]);
+
+  @override
+  Future<void> crateApiChatChatSendAttachment({
+    required String kind,
+    required String name,
+    required String mime,
+    required Uint8List data,
+    required BigInt durationMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(kind, serializer);
+          sse_encode_String(name, serializer);
+          sse_encode_String(mime, serializer);
+          sse_encode_list_prim_u_8_strict(data, serializer);
+          sse_encode_u_64(durationMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 12,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiChatChatSendAttachmentConstMeta,
+        argValues: [kind, name, mime, data, durationMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiChatChatSendAttachmentConstMeta =>
+      const TaskConstMeta(
+        debugName: "chat_send_attachment",
+        argNames: ["kind", "name", "mime", "data", "durationMs"],
+      );
 
   @override
   Future<void> crateApiChatInitApp() {

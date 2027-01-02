@@ -44,11 +44,35 @@ pub struct StoredFile {
     pub known_names: BTreeMap<String, String>,
     /// Base64 `MGS1` frames, oldest first.
     pub history: Vec<String>,
+    /// Member ids previously assigned to this device in the room by the owner
+    /// (a guest gets a new id on every re-entry). Used to keep own messages
+    /// marked as "mine" after leaving and rejoining.
+    #[serde(default)]
+    pub own_ids: Vec<String>,
 }
 
 impl StoredFile {
     pub fn room_key_bytes(&self) -> Result<[u8; 32]> {
         super::crypto::decode_hex_32(&self.room_key)
+    }
+
+    /// Remember a member id that belongs to this device.
+    pub fn mark_own(&mut self, member_id: &str) {
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return;
+        }
+        if !self.own_ids.iter().any(|known| known == member_id) {
+            if self.own_ids.len() >= 32 {
+                self.own_ids.remove(0);
+            }
+            self.own_ids.push(member_id.to_owned());
+        }
+    }
+
+    /// Whether a frame sender id belongs to this device.
+    pub fn is_own(&self, member_id: &str) -> bool {
+        member_id == self.member_id || self.own_ids.iter().any(|known| known == member_id)
     }
 }
 
@@ -291,6 +315,7 @@ mod tests {
             room_key: hex::encode([5u8; 32]),
             known_names: BTreeMap::from([("owner-1".to_owned(), "Алиса".to_owned())]),
             history: vec!["AAAA".into()],
+            own_ids: Vec::new(),
         }
     }
 
@@ -321,6 +346,29 @@ mod tests {
         assert!(LocalStore::open(&dir, "ffffffffffffffffffffffffffffffff", "пароль-123").is_err());
         assert!(LocalStore::open(&base.join("missing"), room_id, "пароль-123").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn own_member_ids_survive_guest_reentry() {
+        let mut data = sample("0123456789abcdef0123456789abcdef");
+        data.member_id = "guest-2".into();
+        data.own_ids = vec!["guest-1".into()];
+        // Frames from the previous guest id and the current one are "mine".
+        assert!(data.is_own("guest-1"));
+        assert!(data.is_own("guest-2"));
+        assert!(!data.is_own("guest-3"));
+        data.mark_own("guest-3");
+        assert!(data.is_own("guest-3"));
+        data.mark_own("guest-3");
+        assert_eq!(data.own_ids.len(), 2);
+
+        // Older saved room files have no `own_ids`: serde default keeps them
+        // readable and the current member id can be carried over.
+        let legacy = r#"{"version":1,"room_id":"r","link":"l","role":"guest","member_id":"guest-old","nickname":"n","owner_id":"o","room_key":"","known_names":{},"history":[]}"#;
+        let mut old: StoredFile = serde_json::from_str(legacy).unwrap();
+        assert!(old.is_own("guest-old"));
+        old.mark_own("guest-old");
+        assert_eq!(old.own_ids, vec!["guest-old".to_owned()]);
     }
 
     #[test]

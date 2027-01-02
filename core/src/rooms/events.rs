@@ -50,6 +50,14 @@ pub enum Command {
         text: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    SendAttachment {
+        kind: String,
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+        duration_ms: u64,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Disconnect {
         reply: oneshot::Sender<Result<(), String>>,
     },

@@ -80,6 +80,18 @@ impl Director {
                 let _ = reply.send(result);
                 self.publish_ui();
             }
+            Command::SendAttachment {
+                kind,
+                name,
+                mime,
+                data,
+                duration_ms,
+                reply,
+            } => {
+                let result = self.send_attachment(&kind, &name, &mime, data, duration_ms);
+                let _ = reply.send(result);
+                self.publish_ui();
+            }
             Command::Disconnect { reply } => {
                 let result = self.disconnect();
                 let _ = reply.send(result);
@@ -105,14 +117,56 @@ impl Director {
             Some(input) => Some(parse_room_link(input).map_err(err_text)?),
             None => None,
         };
-        // A new call is created through the VK Teams guest flow when no VK
-        // account token is supplied, so no VK login is required.
+        let mut owner_id = format!("owner-{}", random_hex(8));
+        let mut room_key: [u8; 32] = random_bytes();
+        let mut existing_file: Option<StoredFile> = None;
+        // One VK call link is one room. If this device already stores a room
+        // for the link, only the owner can reopen it with the right password;
+        // creating a second room on the same link would collide in local
+        // storage and in the VK call signaling.
+        if let Some(parsed_link) = parsed.as_ref() {
+            let dir = room_dir(&parsed_link.room_id);
+            if dir.join("room.enc").exists() {
+                match LocalStore::open(&dir, &parsed_link.room_id, &password) {
+                    Ok(Some(store)) => match store.data.role {
+                        Role::Owner => {
+                            room_key = store.data.room_key_bytes().map_err(err_text)?;
+                            if !store.data.owner_id.is_empty() {
+                                owner_id = store.data.owner_id.clone();
+                            } else if !store.data.member_id.is_empty() {
+                                owner_id = store.data.member_id.clone();
+                            }
+                            existing_file = Some(store.data);
+                        }
+                        Role::Guest => {
+                            return Err(
+                                "На этой ссылке уже есть сохранённая комната, где вы участник. Создать вторую комнату на той же ссылке нельзя."
+                                    .to_owned(),
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(_) => {
+                        return Err(
+                            "На этой ссылке уже есть сохранённая комната. Введите её пароль, чтобы вернуться, или укажите другую ссылку."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        let reopening = existing_file.is_some();
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
-        let owner_id = format!("owner-{}", random_hex(8));
         let owner_instance_id = format!("inst-{}", random_hex(12));
-        let room_key: [u8; 32] = random_bytes();
         let link_input = parsed.as_ref().map(|parsed| parsed.link.clone());
+        let status = if reopening {
+            "Возврат в комнату…".to_owned()
+        } else if access_token.is_empty() {
+            "Создание комнаты через VK Teams…".to_owned()
+        } else {
+            "Создание комнаты через VK…".to_owned()
+        };
         self.session = Some(ActiveSession::new_owner(
             generation,
             parsed,
@@ -123,7 +177,7 @@ impl Director {
         ));
         if let Some(session) = self.session.as_mut() {
             session.owner_nickname = session.nickname.clone();
-            session.status = Some("Создание комнаты через VK Teams…".to_owned());
+            session.status = Some(status);
         }
         tokio::spawn(run_prepare_owner(
             OwnerJob {
@@ -135,6 +189,7 @@ impl Director {
                 owner_id,
                 owner_instance_id,
                 room_key,
+                existing_file,
             },
             self.tx.clone(),
         ));
@@ -155,6 +210,35 @@ impl Director {
         let parsed = parse_room_link(&link).map_err(err_text)?;
         let nickname = normalize_nickname(&nickname).map_err(err_text)?;
         validate_password(&password).map_err(err_text)?;
+        // Saved rooms are bound to their link: a wrong password must not
+        // silently replace a previously saved room, and the owner's room
+        // cannot be joined as a guest.
+        let mut previous_file: Option<StoredFile> = None;
+        {
+            let dir = room_dir(&parsed.room_id);
+            if dir.join("room.enc").exists() {
+                match LocalStore::open(&dir, &parsed.room_id, &password) {
+                    Ok(Some(store)) => match store.data.role {
+                        Role::Guest => {
+                            previous_file = Some(store.data);
+                        }
+                        Role::Owner => {
+                            return Err(
+                                "На этой ссылке уже есть ваша комната-владелец. Откройте её из сохранённых комнат, чтобы вернуться как владелец."
+                                    .to_owned(),
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(_) => {
+                        return Err(
+                            "На этой ссылке уже сохранена комната с другим паролем. Введите пароль этой комнаты или укажите другую ссылку."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
         let instance_id = format!("inst-{}", random_hex(12));
@@ -164,7 +248,11 @@ impl Director {
             nickname.clone(),
             instance_id.clone(),
         );
-        session.status = Some("Подключение к звонку через VK Teams…".to_owned());
+        session.status = Some(if access_token.is_empty() {
+            "Подключение к звонку через VK Teams…".to_owned()
+        } else {
+            "Подключение к звонку через VK…".to_owned()
+        });
         self.session = Some(session);
         tokio::spawn(run_prepare_guest(
             GuestJob {
@@ -174,6 +262,7 @@ impl Director {
                 nickname,
                 password,
                 instance_id,
+                previous_file,
             },
             self.tx.clone(),
         ));
@@ -288,6 +377,7 @@ impl Director {
                     text,
                     sent_at_ms,
                     mine: true,
+                    attachment: None,
                 });
                 persist_session_store(session);
                 let message = LinkMessage::Chat {
@@ -320,10 +410,112 @@ impl Director {
                     text,
                     sent_at_ms,
                     mine: true,
+                    attachment: None,
                 });
                 persist_session_store(session);
             }
         }
+        Ok(())
+    }
+
+    fn send_attachment(
+        &mut self,
+        kind: &str,
+        name: &str,
+        mime: &str,
+        data: Vec<u8>,
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err("Нет активной комнаты".to_owned());
+        };
+        if session.phase != Phase::Connected {
+            return Err("Комната ещё не подключена".to_owned());
+        }
+        let meta = AttachmentMeta {
+            id: random_hex(12),
+            ..attachments::normalize_meta(kind, name, mime, data.len() as u64, duration_ms)
+                .map_err(err_text)?
+        };
+        let room_id = session.room_link.room_id.clone();
+        let room_key = session.room_key;
+        let sender_id = session.member_id.clone();
+        if session.role == Role::Guest && session.link_handle.is_none() {
+            return Err("Соединение с владельцем ещё не установлено".to_owned());
+        }
+        // Local decrypted copy for preview/playback on this device.
+        attachments::write_complete_file(&room_id, &meta, &data).map_err(err_text)?;
+        let sent_at_ms = unix_ms();
+        let mut sequence = session.next_seq;
+        let total_chunks = meta.chunk_count;
+        for (index, raw) in data.chunks(CHUNK_RAW_BYTES).enumerate() {
+            let chunk = AttachmentChunk {
+                id: meta.id.clone(),
+                kind: meta.kind.clone(),
+                name: meta.name.clone(),
+                mime: meta.mime.clone(),
+                size: meta.size,
+                chunk_index: index as u32,
+                chunk_count: total_chunks,
+                duration_ms: meta.duration_ms,
+                data: encode_b64(raw),
+            };
+            let payload = ChatPayload {
+                text: String::new(),
+                sent_at_ms,
+                attachment: Some(chunk),
+            };
+            let json = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+            let frame = crate::rooms::frames::seal(&room_id, &sender_id, sequence, &json, &room_key)
+                .map_err(err_text)?;
+            let frame_b64 = encode_b64(&frame);
+            sequence = sequence.wrapping_add(1);
+            if let Some(store) = session.store.as_mut() {
+                store.push_frame(&frame_b64);
+            }
+            match session.role {
+                Role::Owner => {
+                    let message = LinkMessage::Chat {
+                        v: PROTOCOL_VERSION,
+                        frame: frame_b64,
+                    };
+                    for state in session.guest_links.values() {
+                        let _ = send_link_message(&state.link, &message);
+                    }
+                }
+                Role::Guest => {
+                    let bytes = serde_json::to_vec(&LinkMessage::Chat {
+                        v: PROTOCOL_VERSION,
+                        frame: frame_b64,
+                    })
+                    .map_err(|error| error.to_string())?;
+                    let Some(link) = session.link_handle.as_ref() else {
+                        return Err("Соединение с владельцем ещё не установлено".to_owned());
+                    };
+                    link.send(bytes).map_err(err_text)?;
+                }
+            }
+        }
+        session.next_seq = sequence;
+        let mut state = AttachmentState::new(meta.clone());
+        state.received = (0..total_chunks).collect();
+        state.complete = true;
+        session.attachments.insert(meta.id.clone(), state);
+        let ui = session
+            .attachments
+            .get(&meta.id)
+            .map(|state| attachment_ui(&room_id, state))
+            .expect("attachment state inserted");
+        let nickname = session.nickname.clone();
+        session.push_message(UiMessage {
+            sender_id,
+            nickname,
+            text: String::new(),
+            sent_at_ms,
+            mine: true,
+            attachment: Some(ui),
+        });
+        persist_session_store(session);
         Ok(())
     }
 
@@ -334,7 +526,7 @@ impl Director {
         match session.role {
             Role::Owner => {
                 if session.phase == Phase::Connected {
-                    let bye = bye_bytes("Владелец закрыл комнату");
+                    let bye = bye_bytes("Владелец вышел из комнаты");
                     for state in session.guest_links.values() {
                         state.link.send_then_close(bye.clone());
                     }
@@ -365,15 +557,16 @@ impl Director {
                 }
             }
         }
-        // `session` is dropped here: signaling sockets and link tasks close.
-        let must_delete = session.store_persisted && !session.room_link.room_id.is_empty();
-        let room_id = session.room_link.room_id.clone();
-        drop(session);
-        if must_delete {
-            delete_room_dir(&room_id).map_err(|error| {
-                format!("Не удалось удалить локальные данные комнаты: {error:#}")
-            })?;
+        // Leaving the room keeps its encrypted local data: the owner or a
+        // guest can return later from the saved rooms list by entering the
+        // room password. Only an explicit delete removes the directory.
+        if session.store_persisted
+            && let Some(store) = session.store.as_ref()
+        {
+            let _ = store.persist();
         }
+        // `session` is dropped here: signaling sockets and link tasks close.
+        drop(session);
         Ok(())
     }
 
@@ -481,15 +674,40 @@ impl Director {
                 session.signal = Some(prepared.signal);
                 session.turn = Some(prepared.call.turn);
                 session.store = Some(prepared.store);
-                session.known_names = BTreeMap::from([(
-                    session.member_id.clone(),
-                    session.nickname.clone(),
-                )]);
+                let (history_messages, history_attachments) = session
+                    .store
+                    .as_ref()
+                    .map(|store| {
+                        rebuild_messages_from_history(
+                            &store.data,
+                            &session.room_link.room_id,
+                            &session.room_key,
+                        )
+                    })
+                    .unwrap_or_default();
+                session.known_names = session
+                    .store
+                    .as_ref()
+                    .map(|store| store.data.known_names.clone())
+                    .unwrap_or_default();
+                session
+                    .known_names
+                    .insert(session.member_id.clone(), session.nickname.clone());
+                if let Some(store) = session.store.as_mut() {
+                    store.data.known_names = session.known_names.clone();
+                    store.data.nickname = session.nickname.clone();
+                }
                 session.members = vec![RosterEntry {
                     id: session.member_id.clone(),
                     nickname: session.nickname.clone(),
                     is_owner: true,
                 }];
+                session.messages.clear();
+                for message in history_messages {
+                    session.push_message(message);
+                }
+                session.attachments = history_attachments;
+                session.next_seq = 1;
                 session.phase = Phase::Connected;
                 session.error = None;
                 // Only now, once the room is really active, write the
@@ -886,6 +1104,37 @@ impl Director {
             existing.last_seen_ms = now;
             return;
         }
+        // Nicknames identify participants in the UI, so two active (or
+        // pending) members must not share the same nickname (case-insensitive).
+        let wanted = nickname.trim().to_lowercase();
+        let taken = session
+            .members
+            .iter()
+            .any(|entry| entry.nickname.trim().to_lowercase() == wanted)
+            || session
+                .pending
+                .iter()
+                .any(|request| request.nickname.trim().to_lowercase() == wanted)
+            || session.nickname.trim().to_lowercase() == wanted
+            || session.owner_nickname.trim().to_lowercase() == wanted;
+        if taken {
+            if let Some(signal) = &session.signal {
+                let payload = SignalPayload::JoinRejected {
+                    v: PROTOCOL_VERSION,
+                    instance_id,
+                    reason: format!(
+                        "Ник «{nickname}» уже занят в комнате. Выберите другой ник."
+                    ),
+                };
+                let _ = send_signal_payload(
+                    signal,
+                    &session.password_key,
+                    &session.room_link.room_id,
+                    &payload,
+                );
+            }
+            return;
+        }
         // Room owner counts toward MAX_MEMBERS as well.
         if 1 + session.guest_links.len() + session.pending.len() >= MAX_MEMBERS {
             if let Some(signal) = &session.signal {
@@ -1052,16 +1301,17 @@ fn owner_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[u8
 }
 
 fn owner_on_chat(session: &mut ActiveSession, link_id: &str, frame: String) {
-    let Ok((sender, sequence, text, sent_at_ms)) =
+    let Ok(decoded) =
         decode_chat_frame(&session.room_link.room_id, &session.room_key, &frame)
     else {
         return;
     };
     // The link authenticates the guest; the frame sender must match it and
     // its sequence number must be strictly increasing.
-    if sender != link_id {
+    if decoded.sender_id != link_id {
         return;
     }
+    let sequence = decoded.sequence;
     let Some(state) = session.guest_links.get_mut(link_id) else {
         return;
     };
@@ -1070,22 +1320,13 @@ fn owner_on_chat(session: &mut ActiveSession, link_id: &str, frame: String) {
     }
     state.last_seq = sequence;
 
-    if let Some(store) = session.store.as_mut() {
-        store.push_frame(&frame);
+    let outcome = ingest_decoded_frame(session, &frame, decoded, false);
+    if !outcome.accepted() {
+        return;
     }
-    let nickname = session
-        .known_names
-        .get(link_id)
-        .cloned()
-        .unwrap_or_else(|| link_id.to_owned());
-    session.push_message(UiMessage {
-        sender_id: link_id.to_owned(),
-        nickname,
-        text,
-        sent_at_ms,
-        mine: false,
-    });
-    persist_session_store(session);
+    if outcome.should_persist() {
+        persist_session_store(session);
+    }
 
     let message = LinkMessage::Chat {
         v: PROTOCOL_VERSION,
@@ -1210,7 +1451,11 @@ fn guest_on_welcome(
             is_owner: false,
         });
     }
-    session.known_names = known_names;
+    // Keep names remembered from earlier visits (for old messages), then let
+    // the fresh roster from the owner override them.
+    let mut merged_names = session.known_names.clone();
+    merged_names.extend(known_names);
+    session.known_names = merged_names;
     for entry in &session.members {
         session
             .known_names
@@ -1221,8 +1466,7 @@ fn guest_on_welcome(
         .insert(session.owner_id.clone(), session.owner_nickname.clone());
     session
         .known_names
-        .entry(session.member_id.clone())
-        .or_insert_with(|| session.nickname.clone());
+        .insert(session.member_id.clone(), session.nickname.clone());
 
     if let Some(store) = session.store.as_mut() {
         store.data.member_id = session.member_id.clone();
@@ -1230,14 +1474,18 @@ fn guest_on_welcome(
         store.data.nickname = session.nickname.clone();
         store.data.room_key = hex::encode(session.room_key);
         store.data.known_names = session.known_names.clone();
+        store.data.mark_own(&session.member_id);
     }
     if first {
+        let rebuilt = session.store.as_ref().map(|store| {
+            rebuild_messages_from_history(&store.data, &store.data.room_id, &session.room_key)
+        });
         session.messages.clear();
-        if let Some(store) = session.store.as_ref() {
-            let decoded = decode_history(&store.data);
-            for message in decoded {
+        if let Some((messages, attachments)) = rebuilt {
+            for message in messages {
                 session.push_message(message);
             }
+            session.attachments = attachments;
         }
         persist_session_store(session);
     }
@@ -1252,30 +1500,31 @@ fn guest_on_history(session: &mut ActiveSession, v: u8, frames: Vec<String>, _do
     }
     let room_key = session.room_key;
     let room_id = session.room_link.room_id.clone();
+    let mut changed = false;
     for frame in frames {
-        let Ok((sender, _sequence, text, sent_at_ms)) =
-            decode_chat_frame(&room_id, &room_key, &frame)
-        else {
+        // On re-entry the local history from the previous visit is already
+        // in the store; the owner sends the full history again, so skip frames
+        // that we already have instead of duplicating messages.
+        let already_have = session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.history.iter().any(|known| known == &frame));
+        if already_have {
+            continue;
+        }
+        let Ok(decoded) = decode_chat_frame(&room_id, &room_key, &frame) else {
             continue;
         };
-        if let Some(store) = session.store.as_mut() {
-            store.push_frame(&frame);
+        let mine = session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.is_own(&decoded.sender_id));
+        let outcome = ingest_decoded_frame(session, &frame, decoded, mine);
+        if outcome.accepted() {
+            changed = true;
         }
-        let nickname = session
-            .known_names
-            .get(&sender)
-            .cloned()
-            .unwrap_or_else(|| sender.clone());
-        let mine = sender == session.member_id;
-        session.push_message(UiMessage {
-            sender_id: sender,
-            nickname,
-            text,
-            sent_at_ms,
-            mine,
-        });
     }
-    if !session.messages.is_empty() || session.store.is_some() {
+    if changed {
         persist_session_store(session);
     }
 }
@@ -1303,31 +1552,24 @@ fn guest_on_chat(session: &mut ActiveSession, v: u8, frame: String) -> GuestOutc
     if v != PROTOCOL_VERSION || session.phase != Phase::Connected {
         return GuestOutcome::Continue;
     }
-    let Ok((sender, _sequence, text, sent_at_ms)) =
+    let Ok(decoded) =
         decode_chat_frame(&session.room_link.room_id, &session.room_key, &frame)
     else {
         return GuestOutcome::Continue;
     };
     // The owner never echoes our own frames back; ignore replays.
-    if sender == session.member_id {
+    if decoded.sender_id == session.member_id
+        || session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.is_own(&decoded.sender_id))
+    {
         return GuestOutcome::Continue;
     }
-    if let Some(store) = session.store.as_mut() {
-        store.push_frame(&frame);
+    let outcome = ingest_decoded_frame(session, &frame, decoded, false);
+    if outcome.should_persist() {
+        persist_session_store(session);
     }
-    let nickname = session
-        .known_names
-        .get(&sender)
-        .cloned()
-        .unwrap_or_else(|| sender.clone());
-    session.push_message(UiMessage {
-        sender_id: sender,
-        nickname,
-        text,
-        sent_at_ms,
-        mine: false,
-    });
-    persist_session_store(session);
     GuestOutcome::Continue
 }
 

@@ -16,6 +16,7 @@
 //! Call creation/joining and VK Teams guest access live in [`crate::vk`];
 //! the TURN/STUN transport lives in `crate::net`.
 
+pub mod attachments;
 pub mod crypto;
 pub mod events;
 pub mod frames;

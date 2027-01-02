@@ -3,6 +3,8 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
+import 'dart:typed_data';
+
 import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
@@ -45,6 +47,20 @@ Future<void> chatReject({required String instanceId}) =>
 
 Future<void> chatSendText({required String text}) =>
     RustLib.instance.api.crateApiChatChatSendText(text: text);
+
+Future<void> chatSendAttachment({
+  required String kind,
+  required String name,
+  required String mime,
+  required Uint8List data,
+  required BigInt durationMs,
+}) => RustLib.instance.api.crateApiChatChatSendAttachment(
+  kind: kind,
+  name: name,
+  mime: mime,
+  data: data,
+  durationMs: durationMs,
+);
 
 Future<void> chatDisconnect() =>
     RustLib.instance.api.crateApiChatChatDisconnect();

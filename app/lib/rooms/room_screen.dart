@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:audioplayers/audioplayers.dart';
+import 'package:file_picker/file_picker.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:record/record.dart';
 
 import '../bridge/rust_bridge.dart';
 import '../src/rust/api/chat.dart';
 import '../ui/volna_theme.dart';
 import '../ui/volna_widgets.dart';
+import '../vk/vk_auth.dart';
 
 /// «Волна»: комнаты поверх VK-звонка.
 ///
@@ -38,6 +44,16 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _polling = false;
   bool _busy = false;
   bool _sending = false;
+  bool _vkBusy = false;
+  bool _vkLoggedIn = false;
+  bool _useVkLogin = false;
+  bool _autoApprove = true;
+  final Set<String> _autoApproving = <String>{};
+  bool _sendingAttachment = false;
+  final AudioRecorder _recorder = AudioRecorder();
+  bool _recording = false;
+  Timer? _recordTimer;
+  Duration _recordElapsed = Duration.zero;
   bool _showCreatePassword = false;
   bool _showJoinPassword = false;
   int _formTab = 0;
@@ -57,6 +73,8 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _recordTimer?.cancel();
+    unawaited(_recorder.dispose());
     _scroll.dispose();
     _messageInput.dispose();
     _createNickname.dispose();
@@ -90,6 +108,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _rustFailed = false;
       _bootError = '';
     });
+    await _refreshVkStatus();
     await _refreshSavedRooms();
     await _poll();
     if (!mounted) return;
@@ -130,11 +149,36 @@ class _ChatScreenState extends State<ChatScreen> {
       });
       if (nowIdle) _scrollKey = '';
       if (wasIdle != nowIdle) unawaited(_refreshSavedRooms());
+      _maybeAutoApprove(snap);
       _maybeScroll(snap);
     } catch (_) {
       // Временная ошибка опроса: следующий тик повторит попытку.
     } finally {
       _polling = false;
+    }
+  }
+
+  /// В режиме «Впускать автоматически» владелец подтверждает новые заявки
+  /// сам, не дожидаясь нажатия кнопки. По умолчанию включено.
+  void _maybeAutoApprove(_Snapshot snap) {
+    if (!_autoApprove || snap.phase != 'connected' || snap.role != 'owner') {
+      _autoApproving.clear();
+      return;
+    }
+    final pendingIds = snap.pending.map((request) => request.instanceId).toSet();
+    _autoApproving.removeWhere((id) => !pendingIds.contains(id));
+    for (final request in snap.pending) {
+      if (!_autoApproving.add(request.instanceId)) continue;
+      unawaited(_autoApproveRequest(request.instanceId));
+    }
+  }
+
+  Future<void> _autoApproveRequest(String instanceId) async {
+    try {
+      await chatApprove(instanceId: instanceId);
+    } catch (_) {
+      // Заявка могла устареть — следующий снимок состояния всё поправит.
+      _autoApproving.remove(instanceId);
     }
   }
 
@@ -154,6 +198,109 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   // -------------------------------------------------------------------------
+  // Доступ: без входа в VK (VK Teams) или с аккаунтом VK
+  // -------------------------------------------------------------------------
+
+  Future<void> _refreshVkStatus() async {
+    final has = await VkAuth.has();
+    if (mounted) setState(() => _vkLoggedIn = has);
+  }
+
+  Future<bool> _loginVk() async {
+    if (_vkBusy) return false;
+    setState(() => _vkBusy = true);
+    final error = await VkAuth.login();
+    if (!mounted) return false;
+    setState(() => _vkBusy = false);
+    await _refreshVkStatus();
+    if (error != null) {
+      _showMessage('Не удалось войти в VK: $error');
+      return false;
+    }
+    final notice = VkAuth.lastNotice;
+    _showMessage(
+      notice == null ? 'Вход в VK выполнен' : 'Вход в VK выполнен. $notice',
+    );
+    return true;
+  }
+
+  Future<void> _logoutVk() async {
+    if (_vkBusy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Выйти из аккаунта VK?'),
+        content: const Text(
+          'Сохранённый токен VK будет удалён с этого устройства. Для комнат '
+          'в режиме «С входом в VK» понадобится войти заново.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: VolnaColors.coral,
+              foregroundColor: const Color(0xFF1C0509),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Выйти'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _vkBusy = true);
+    final ok = await VkAuth.delete();
+    if (!mounted) return;
+    setState(() => _vkBusy = false);
+    await _refreshVkStatus();
+    _showMessage(
+      ok
+          ? 'Вы вышли из VK'
+          : 'Не удалось полностью удалить данные входа VK с устройства',
+    );
+  }
+
+  /// Токен для ядра: пустая строка в режиме без входа в VK (гостевой доступ
+  /// VK Teams) или токен аккаунта VK в режиме «С входом в VK».
+  Future<String?> _ensureAccessToken() async {
+    if (!_useVkLogin) return '';
+    final existing = await VkAuth.get();
+    if (existing != null && existing.trim().isNotEmpty) {
+      return existing.trim();
+    }
+    if (!mounted) return null;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Вход в VK'),
+        content: const Text(
+          'Выбран режим «С входом в VK». Войдите в аккаунт VK, чтобы '
+          'создавать комнаты и подключаться к ним, или переключитесь на '
+          'режим «Без входа в VK».',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Войти в VK'),
+          ),
+        ],
+      ),
+    );
+    if (accepted != true || !mounted) return null;
+    final ok = await _loginVk();
+    if (!ok) return null;
+    final token = await VkAuth.get();
+    return (token != null && token.trim().isNotEmpty) ? token.trim() : null;
+  }
+
+  // -------------------------------------------------------------------------
   // Действия
   // -------------------------------------------------------------------------
 
@@ -170,10 +317,12 @@ class _ChatScreenState extends State<ChatScreen> {
       _showMessage('Пароль должен быть не короче 4 символов');
       return;
     }
+    final token = await _ensureAccessToken();
+    if (token == null || !mounted) return;
     setState(() => _busy = true);
     try {
       await chatCreateRoom(
-        accessToken: '',
+        accessToken: token,
         link: link.isEmpty ? null : link,
         nickname: nickname,
         password: password,
@@ -193,7 +342,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final nickname = _joinNickname.text.trim();
     final password = _joinPassword.text;
     if (link.isEmpty) {
-      _showMessage('Вставьте ссылку на VK-звонок');
+      _showMessage('Вставьте ссылку или код комнаты');
       return;
     }
     if (nickname.isEmpty) {
@@ -204,10 +353,12 @@ class _ChatScreenState extends State<ChatScreen> {
       _showMessage('Пароль должен быть не короче 4 символов');
       return;
     }
+    final token = await _ensureAccessToken();
+    if (token == null || !mounted) return;
     setState(() => _busy = true);
     try {
       await chatJoinRoom(
-        accessToken: '',
+        accessToken: token,
         link: link,
         nickname: nickname,
         password: password,
@@ -218,6 +369,207 @@ class _ChatScreenState extends State<ChatScreen> {
       _showMessage(_cleanError(error));
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Вложения: фото, видео, файлы и голосовые
+  // -------------------------------------------------------------------------
+
+  Future<void> _showAttachmentMenu() async {
+    if (_sendingAttachment || !mounted) return;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: VolnaColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const Icon(Icons.photo_rounded, color: VolnaColors.aqua),
+              title: const Text('Фото'),
+              subtitle: const Text('Картинка из галереи или файл изображения'),
+              onTap: () => Navigator.pop(ctx, 'image'),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.video_library_rounded,
+                color: VolnaColors.violet,
+              ),
+              title: const Text('Видео'),
+              subtitle: const Text('Видеофайл с устройства'),
+              onTap: () => Navigator.pop(ctx, 'video'),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.insert_drive_file_rounded,
+                color: VolnaColors.amber,
+              ),
+              title: const Text('Файл'),
+              subtitle: const Text('Любой документ до 20 МБ'),
+              onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.mic_rounded,
+                color: VolnaColors.coral,
+              ),
+              title: const Text('Голосовое сообщение'),
+              subtitle: const Text('Записать голос с микрофона'),
+              onTap: () => Navigator.pop(ctx, 'voice'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    if (choice == 'voice') {
+      await _startVoiceRecording();
+    } else {
+      await _pickAndSend(choice);
+    }
+  }
+
+  Future<void> _pickAndSend(String kind) async {
+    if (_sendingAttachment || !mounted) return;
+    try {
+      final type = switch (kind) {
+        'image' => FileType.image,
+        'video' => FileType.video,
+        _ => FileType.any,
+      };
+      final picked = await FilePicker.pickFile(type: type);
+      if (picked == null || !mounted) return;
+      final path = picked.path;
+      if (path == null) {
+        _showMessage('Не удалось получить доступ к выбранному файлу');
+        return;
+      }
+      final file = File(path);
+      final length = await file.length();
+      if (length <= 0) {
+        _showMessage('Файл пустой');
+        return;
+      }
+      if (length > 20 * 1024 * 1024) {
+        _showMessage('Файл слишком большой: максимум 20 МБ');
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      await _sendAttachmentBytes(
+        kind: kind,
+        name: picked.name,
+        mime: mimeFromFileName(picked.name, kind),
+        bytes: bytes,
+        durationMs: 0,
+      );
+    } catch (error) {
+      _showMessage('Не удалось выбрать файл: $error');
+    }
+  }
+
+  Future<void> _sendAttachmentBytes({
+    required String kind,
+    required String name,
+    required String mime,
+    required Uint8List bytes,
+    required int durationMs,
+  }) async {
+    if (!mounted) return;
+    setState(() => _sendingAttachment = true);
+    try {
+      await chatSendAttachment(
+        kind: kind,
+        name: name,
+        mime: mime,
+        data: bytes,
+        durationMs: BigInt.from(durationMs),
+      );
+      await _poll();
+    } catch (error) {
+      _showMessage(_cleanError(error));
+    } finally {
+      if (mounted) setState(() => _sendingAttachment = false);
+    }
+  }
+
+  Future<void> _startVoiceRecording() async {
+    if (_recording) return;
+    try {
+      final allowed = await _recorder.hasPermission();
+      if (!allowed) {
+        _showMessage('Нужно разрешение на доступ к микрофону');
+        return;
+      }
+      final temp = await Directory.systemTemp.createTemp('volna_voice_');
+      final path =
+          '${temp.path}${Platform.pathSeparator}voice_${DateTime.now().millisecondsSinceEpoch}.wav';
+      await _recorder.start(const RecordConfig(encoder: AudioEncoder.wav), path: path);
+      if (!mounted) return;
+      setState(() {
+        _recording = true;
+        _recordElapsed = Duration.zero;
+      });
+      _recordTimer?.cancel();
+      _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) {
+          setState(() => _recordElapsed += const Duration(seconds: 1));
+        }
+      });
+    } catch (error) {
+      _showMessage('Не удалось начать запись: $error');
+    }
+  }
+
+  Future<void> _stopVoiceRecording({required bool send}) async {
+    if (!_recording) return;
+    _recordTimer?.cancel();
+    _recordTimer = null;
+    final elapsed = _recordElapsed;
+    String? path;
+    try {
+      path = await _recorder.stop();
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _recording = false;
+        _recordElapsed = Duration.zero;
+      });
+    }
+    if (path == null) return;
+    final file = File(path);
+    try {
+      if (!send) {
+        if (await file.exists()) await file.delete();
+        return;
+      }
+      if (!await file.exists()) {
+        _showMessage('Запись не сохранилась');
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        _showMessage('Запись получилась пустой');
+        return;
+      }
+      final durationMs = elapsed.inMilliseconds > 0
+          ? elapsed.inMilliseconds
+          : 1000;
+      await _sendAttachmentBytes(
+        kind: 'voice',
+        name: 'voice_${DateTime.now().millisecondsSinceEpoch}.wav',
+        mime: 'audio/wav',
+        bytes: bytes,
+        durationMs: durationMs,
+      );
+      unawaited(file.delete().then((_) {}, onError: (_) {}));
+    } catch (error) {
+      _showMessage('Не удалось отправить голосовое: $error');
     }
   }
 
@@ -256,17 +608,15 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _disconnect() async {
     if (_busy) return;
-    final snap = _snapshot;
-    final phase = snap?.phase ?? 'idle';
-    final failed = phase == 'failed';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(failed ? 'Закрыть комнату?' : 'Отключиться от комнаты?'),
+        title: const Text('Выйти из комнаты?'),
         content: const Text(
-          'Все локальные данные комнаты, включая зашифрованную историю '
-          'сообщений, будут удалены с этого устройства. Для повторного входа '
-          'понадобится пароль комнаты.',
+          'Комната останется сохранённой на этом устройстве в зашифрованном '
+          'виде. Вернуться в неё можно будет из списка сохранённых комнат по '
+          'паролю. Чтобы удалить комнату с устройства, нажмите на корзину в '
+          'списке сохранённых комнат.',
         ),
         actions: [
           TextButton(
@@ -279,7 +629,7 @@ class _ChatScreenState extends State<ChatScreen> {
               foregroundColor: const Color(0xFF1C0509),
             ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: Text(failed ? 'Закрыть и удалить' : 'Отключиться'),
+            child: const Text('Выйти'),
           ),
         ],
       ),
@@ -318,70 +668,131 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _openSavedRoom(_SavedRoom room) async {
+    if (room.link.isEmpty) {
+      _showMessage('В сохранённой комнате нет ссылки на звонок');
+      return;
+    }
+    if (_busy) return;
+    final nick = TextEditingController(text: room.nickname);
     final pass = TextEditingController();
-    final password = await showDialog<String>(
+    final result = await showDialog<({String nickname, String password})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Пароль комнаты'),
-        content: SizedBox(
-          width: 380,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                room.link.isEmpty ? room.roomId : room.link,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: VolnaColors.textMuted, fontSize: 12),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: pass,
-                autofocus: true,
-                obscureText: true,
-                onSubmitted: (value) => Navigator.pop(ctx, value),
-                decoration: const InputDecoration(
-                  labelText: 'Пароль',
-                  hintText: 'Введите пароль, заданный при создании комнаты',
+      builder: (ctx) {
+        void submit() => Navigator.pop(ctx, (
+              nickname: nick.text.trim(),
+              password: pass.text,
+            ));
+        return AlertDialog(
+          title: const Text('Вернуться в комнату'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Код: ${roomCodeFromLink(room.link)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: VolnaColors.text,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 4),
+                Text(
+                  room.link,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: VolnaColors.textMuted,
+                    fontSize: 11.5,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  room.role == 'owner'
+                      ? 'Вы владелец этой комнаты. Введите пароль, чтобы вернуться и снова принимать участников.'
+                      : 'Вы участник этой комнаты. Введите пароль, чтобы снова отправить заявку владельцу.',
+                  style: const TextStyle(
+                    color: VolnaColors.textMuted,
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: nick,
+                  maxLength: 32,
+                  textInputAction: TextInputAction.next,
+                  decoration: const InputDecoration(
+                    labelText: 'Ваш ник в комнате',
+                    counterText: '',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: pass,
+                  autofocus: true,
+                  obscureText: true,
+                  onSubmitted: (_) => submit(),
+                  decoration: const InputDecoration(
+                    labelText: 'Пароль комнаты',
+                    hintText: 'Введите пароль комнаты',
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, pass.text),
-            child: const Text('Открыть'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: submit,
+              child: const Text('Войти'),
+            ),
+          ],
+        );
+      },
     );
+    nick.dispose();
     pass.dispose();
-    if (password == null || !mounted) return;
+    if (result == null || !mounted) return;
+    if (result.nickname.isEmpty) {
+      _showMessage('Введите ник');
+      return;
+    }
+    if (result.password.isEmpty) {
+      _showMessage('Введите пароль комнаты');
+      return;
+    }
+    final token = await _ensureAccessToken();
+    if (token == null || !mounted) return;
+    setState(() => _busy = true);
     try {
-      final raw = await chatOpenHistory(roomId: room.roomId, password: password);
-      if (!mounted) return;
-      final data = jsonDecode(raw) as Map<String, dynamic>;
-      final messages = ((data['messages'] as List<dynamic>?) ?? const <dynamic>[])
-          .whereType<Map<String, dynamic>>()
-          .map(_ChatMessage.fromJson)
-          .toList();
-      await showDialog<void>(
-        context: context,
-        builder: (_) => _SavedHistoryDialog(
-          link: data['link'] as String? ?? room.link,
-          nickname: data['nickname'] as String? ?? room.nickname,
-          role: data['role'] as String? ?? room.role,
-          messages: messages,
-        ),
-      );
+      if (room.role == 'owner') {
+        await chatCreateRoom(
+          accessToken: token,
+          link: room.link,
+          nickname: result.nickname,
+          password: result.password,
+        );
+      } else {
+        await chatJoinRoom(
+          accessToken: token,
+          link: room.link,
+          nickname: result.nickname,
+          password: result.password,
+        );
+      }
+      await _poll();
     } catch (error) {
       _showMessage(_cleanError(error));
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -391,8 +802,9 @@ class _ChatScreenState extends State<ChatScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Удалить сохранённую комнату?'),
         content: const Text(
-          'Зашифрованная история этой комнаты будет удалена с устройства без '
-          'возможности восстановления.',
+          'Комната и её зашифрованная история будут удалены с устройства без '
+          'возможности восстановления. Чтобы просто выйти из комнаты, '
+          'используйте кнопку «Выйти» внутри неё.',
         ),
         actions: [
           TextButton(
@@ -419,9 +831,9 @@ class _ChatScreenState extends State<ChatScreen> {
     await _refreshSavedRooms();
   }
 
-  Future<void> _copyLink(String link) async {
-    await Clipboard.setData(ClipboardData(text: link));
-    _showMessage('Ссылка скопирована');
+  Future<void> _copyValue(String value, String notice) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    _showMessage(notice);
   }
 
   void _showMessage(String text) {
@@ -503,8 +915,6 @@ class _ChatScreenState extends State<ChatScreen> {
             const SizedBox(height: 12),
             _accessCard(),
             const SizedBox(height: 12),
-            _heroCard(),
-            const SizedBox(height: 12),
             _lobbyForm(),
             const SizedBox(height: 12),
             SizedBox(height: 230, child: _savedPanel()),
@@ -537,8 +947,6 @@ class _ChatScreenState extends State<ChatScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _heroCard(),
-                const SizedBox(height: 16),
                 _lobbyForm(),
                 const SizedBox(height: 16),
                 _howItWorks(),
@@ -591,11 +999,11 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _accessCard() {
-    const color = VolnaColors.aqua;
+    final color = _useVkLogin ? VolnaColors.amber : VolnaColors.aqua;
     return VolnaCard(
       padding: const EdgeInsets.all(14),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
@@ -607,16 +1015,18 @@ class _ChatScreenState extends State<ChatScreen> {
                   color: color.withValues(alpha: 0.13),
                   border: Border.all(color: color.withValues(alpha: 0.35)),
                 ),
-                child: const Icon(
-                  Icons.shield_rounded,
+                child: Icon(
+                  _useVkLogin
+                      ? Icons.account_circle_rounded
+                      : Icons.shield_rounded,
                   size: 18,
                   color: color,
                 ),
               ),
               const SizedBox(width: 10),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  'Без входа в VK',
+                  _useVkLogin ? 'С входом в VK' : 'Без входа в VK',
                   style: TextStyle(
                     fontWeight: FontWeight.w800,
                     fontSize: 14,
@@ -627,16 +1037,160 @@ class _ChatScreenState extends State<ChatScreen> {
             ],
           ),
           const SizedBox(height: 10),
-          const Text(
-            'Комнаты работают через гостевой доступ VK Teams: аккаунт VK, '
-            'логин и пароль не нужны. Пароль комнаты в VK не передаётся.',
-            style: TextStyle(
-              color: VolnaColors.textMuted,
-              fontSize: 12,
-              height: 1.4,
+          Row(
+            children: [
+              Expanded(
+                child: _accessModeButton(
+                  useVk: false,
+                  icon: Icons.shield_rounded,
+                  label: 'Без входа в VK',
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _accessModeButton(
+                  useVk: true,
+                  icon: Icons.account_circle_rounded,
+                  label: 'С входом в VK',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_useVkLogin) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _vkLoggedIn ? 'VK подключён' : 'Вход в VK не выполнен',
+                    style: TextStyle(
+                      color: _vkLoggedIn
+                          ? VolnaColors.aqua
+                          : VolnaColors.amber,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                if (_vkBusy)
+                  const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.2),
+                  )
+                else if (_vkLoggedIn)
+                  TextButton.icon(
+                    onPressed: _logoutVk,
+                    style: TextButton.styleFrom(
+                      foregroundColor: VolnaColors.textMuted,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.logout_rounded, size: 15),
+                    label: const Text(
+                      'Выйти',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  )
+                else
+                  FilledButton(
+                    onPressed: _loginVk,
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    child: const Text('Войти в VK'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Звонок идёт через ваш аккаунт VK. Пароль комнаты в VK не '
+              'передаётся.',
+              style: TextStyle(
+                color: VolnaColors.textMuted,
+                fontSize: 12,
+                height: 1.4,
+              ),
+            ),
+          ] else
+            const Text(
+              'Гостевой доступ VK Teams: аккаунт VK, логин и пароль не нужны. '
+              'Пароль комнаты в VK не передаётся.',
+              style: TextStyle(
+                color: VolnaColors.textMuted,
+                fontSize: 12,
+                height: 1.4,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _accessModeButton({
+    required bool useVk,
+    required IconData icon,
+    required String label,
+  }) {
+    final selected = _useVkLogin == useVk;
+    final color = useVk ? VolnaColors.amber : VolnaColors.aqua;
+    final radius = BorderRadius.circular(12);
+    return Material(
+      color: Colors.transparent,
+      borderRadius: radius,
+      child: InkWell(
+        borderRadius: radius,
+        onTap: _busy || _vkBusy
+            ? null
+            : () => setState(() => _useVkLogin = useVk),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            color: selected
+                ? color.withValues(alpha: 0.16)
+                : VolnaColors.bgDeep.withValues(alpha: 0.45),
+            border: Border.all(
+              color: selected
+                  ? color.withValues(alpha: 0.55)
+                  : VolnaColors.strokeSoft,
             ),
           ),
-        ],
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? color : VolnaColors.textFaint,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: selected ? VolnaColors.text : VolnaColors.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -709,9 +1263,9 @@ class _ChatScreenState extends State<ChatScreen> {
                               ),
                               const SizedBox(height: 6),
                               const Text(
-                                'После подключения история комнаты хранится '
-                                'здесь в зашифрованном виде — до выхода из '
-                                'комнаты или удаления.',
+                                'Комнаты сохраняются здесь в зашифрованном '
+                                'виде. Нажмите на комнату и введите пароль, '
+                                'чтобы вернуться в неё.',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   color: VolnaColors.textFaint,
@@ -787,7 +1341,9 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        room.link.isEmpty ? room.roomId : room.link,
+                        room.link.isEmpty
+                            ? room.roomId
+                            : 'Код: ${roomCodeFromLink(room.link)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -823,106 +1379,6 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _heroCard() {
-    return Container(
-      padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(22),
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Color(0xFF12303F), Color(0xFF141C3A)],
-        ),
-        border: Border.all(color: VolnaColors.stroke.withValues(alpha: 0.7)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.22),
-            blurRadius: 24,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final text = Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Комнаты',
-                style: TextStyle(
-                  fontSize: 28,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 0.1,
-                  color: VolnaColors.text,
-                  height: 1.1,
-                ),
-              ),
-              const SizedBox(height: 9),
-              const Text(
-                'Личные и групповые чаты через VK-звонок — без входа в VK, '
-                'через гостевой доступ VK Teams. Сообщения шифруются на '
-                'устройствах участников — VK видит только зашифрованные пакеты.',
-                style: TextStyle(
-                  color: VolnaColors.textMuted,
-                  fontSize: 13.5,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 14),
-              const Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  VolnaPill(
-                    label: 'E2EE AES-256-GCM',
-                    color: VolnaColors.aqua,
-                    icon: Icons.lock_rounded,
-                  ),
-                  VolnaPill(
-                    label: 'до 20 участников',
-                    color: VolnaColors.violet,
-                    icon: Icons.groups_rounded,
-                  ),
-                  VolnaPill(
-                    label: 'без VPN',
-                    color: VolnaColors.amber,
-                    icon: Icons.bolt_rounded,
-                  ),
-                  VolnaPill(
-                    label: 'без входа в VK',
-                    color: VolnaColors.aquaBright,
-                    icon: Icons.shield_rounded,
-                  ),
-                ],
-              ),
-            ],
-          );
-          if (constraints.maxWidth < 560) return text;
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(child: text),
-              const SizedBox(width: 16),
-              Container(
-                width: 98,
-                height: 98,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Colors.white.withValues(alpha: 0.035),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.06),
-                  ),
-                ),
-                alignment: Alignment.center,
-                child: const VolnaMark(size: 58),
-              ),
-            ],
-          );
-        },
       ),
     );
   }
@@ -1061,10 +1517,10 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       _field(
         controller: _createLink,
-        label: 'Ссылка на VK-звонок (необязательно)',
-        hint: 'https://vk.com/call/join/…',
+        label: 'Ссылка или код VK-звонка (необязательно)',
+        hint: 'https://vk.com/call/join/… или код комнаты',
         helper:
-            'Можно вставить ссылку на существующий звонок. Оставьте пустым: новый звонок создастся автоматически через VK Teams, а ссылка появится в комнате.',
+            'Можно вставить ссылку на существующий звонок или код комнаты. Оставьте пустым: новый звонок создастся автоматически, а ссылка и код появятся в комнате.',
         action: TextInputAction.done,
         onSubmitted: (_) => _createRoom(),
       ),
@@ -1082,9 +1538,10 @@ class _ChatScreenState extends State<ChatScreen> {
     return [
       _field(
         controller: _joinLink,
-        label: 'Ссылка на VK-звонок',
-        hint: 'https://vk.com/call/join/…',
-        helper: 'Ссылка, которую прислал владелец комнаты.',
+        label: 'Ссылка или код комнаты',
+        hint: 'https://vk.com/call/join/… или код комнаты',
+        helper:
+            'Вставьте ссылку на звонок или код комнаты — ссылка создастся автоматически. Код можно скопировать в комнате.',
         action: TextInputAction.next,
       ),
       _field(
@@ -1166,7 +1623,7 @@ class _ChatScreenState extends State<ChatScreen> {
         VolnaColors.aqua,
       ),
       (
-        'Вход в VK не нужен: звонок создаётся и открывается через гостевой доступ VK Teams.',
+        'Можно выбрать режим без входа в VK (гостевой доступ VK Teams) или войти в свой аккаунт VK.',
         VolnaColors.amber,
       ),
       (
@@ -1182,7 +1639,7 @@ class _ChatScreenState extends State<ChatScreen> {
         VolnaColors.violet,
       ),
       (
-        '«Отключиться» стирает локальные данные комнаты с устройства — для возврата снова понадобится пароль.',
+        '«Выйти» оставляет комнату сохранённой на устройстве в зашифрованном виде — вернуться в неё можно по паролю.',
         VolnaColors.amber,
       ),
     ];
@@ -1265,6 +1722,10 @@ class _ChatScreenState extends State<ChatScreen> {
         if (link != null && link.isNotEmpty && !typingCompact) ...[
           const SizedBox(height: 10),
           _linkBar(link),
+        ],
+        if (isOwner && connected && !typingCompact) ...[
+          const SizedBox(height: 10),
+          _autoApproveBar(),
         ],
         if (snap.error != null) ...[
           const SizedBox(height: 10),
@@ -1476,7 +1937,7 @@ class _ChatScreenState extends State<ChatScreen> {
     required bool compact,
   }) {
     final isOwner = snap.isOwner;
-    final disconnectLabel = connected || failed ? 'Отключиться' : 'Отменить';
+    final disconnectLabel = connected || failed ? 'Выйти' : 'Отменить';
     final subtitle = isOwner
         ? 'Вы — владелец и подтверждаете новых участников'
         : 'Вы — участник комнаты';
@@ -1648,8 +2109,9 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               const SizedBox(height: 10),
               const Text(
-                'Нажмите «Закрыть комнату», чтобы удалить её локальные данные, '
-                'затем попробуйте снова.',
+                'Нажмите «Выйти», чтобы вернуться в лобби. Комната сохранится '
+                'на устройстве в зашифрованном виде — вернуться в неё можно '
+                'будет по паролю.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: VolnaColors.textFaint,
@@ -1661,7 +2123,7 @@ class _ChatScreenState extends State<ChatScreen> {
               SizedBox(
                 width: 220,
                 child: VolnaPrimaryButton(
-                  label: 'Закрыть комнату',
+                  label: 'Выйти',
                   icon: Icons.logout_rounded,
                   onPressed: _busy ? null : _disconnect,
                 ),
@@ -1675,6 +2137,77 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _linkBar(String link) {
+    final code = roomCodeFromLink(link);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
+      decoration: BoxDecoration(
+        color: VolnaColors.surfaceHigh.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: VolnaColors.strokeSoft),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.tag_rounded, size: 18, color: VolnaColors.aqua),
+              const SizedBox(width: 9),
+              Expanded(
+                child: SelectableText(
+                  'Код комнаты: $code',
+                  maxLines: 1,
+                  style: const TextStyle(
+                    color: VolnaColors.text,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Скопировать код',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _copyValue(code, 'Код комнаты скопирован'),
+                icon: const Icon(
+                  Icons.copy_rounded,
+                  size: 17,
+                  color: VolnaColors.aqua,
+                ),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              const Icon(Icons.link_rounded, size: 16, color: VolnaColors.textMuted),
+              const SizedBox(width: 9),
+              Expanded(
+                child: SelectableText(
+                  link,
+                  maxLines: 1,
+                  style: const TextStyle(
+                    color: VolnaColors.textMuted,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Скопировать ссылку',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _copyValue(link, 'Ссылка скопирована'),
+                icon: const Icon(
+                  Icons.link_rounded,
+                  size: 17,
+                  color: VolnaColors.aqua,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _autoApproveBar() {
+    final color = _autoApprove ? VolnaColors.aqua : VolnaColors.amber;
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
       decoration: BoxDecoration(
@@ -1684,27 +2217,57 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       child: Row(
         children: [
-          const Icon(Icons.link_rounded, size: 18, color: VolnaColors.aqua),
+          Icon(
+            _autoApprove
+                ? Icons.how_to_reg_rounded
+                : Icons.pending_actions_rounded,
+            size: 18,
+            color: color,
+          ),
           const SizedBox(width: 9),
           Expanded(
-            child: SelectableText(
-              link,
-              maxLines: 1,
-              style: const TextStyle(
-                color: VolnaColors.textMuted,
-                fontSize: 12.5,
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _autoApprove
+                      ? 'Впускать автоматически'
+                      : 'Впускать по заявкам',
+                  style: const TextStyle(
+                    color: VolnaColors.text,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  _autoApprove
+                      ? 'Новые участники подключаются без подтверждения'
+                      : 'Новые участники ждут вашего подтверждения',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: VolnaColors.textMuted,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
             ),
           ),
-          IconButton(
-            tooltip: 'Скопировать ссылку',
-            visualDensity: VisualDensity.compact,
-            onPressed: () => _copyLink(link),
-            icon: const Icon(
-              Icons.copy_rounded,
-              size: 17,
-              color: VolnaColors.aqua,
-            ),
+          Switch.adaptive(
+            value: _autoApprove,
+            activeThumbColor: VolnaColors.aquaBright,
+            activeTrackColor: VolnaColors.aquaDeep,
+            onChanged: (value) {
+              setState(() {
+                _autoApprove = value;
+                if (value) _autoApproving.clear();
+              });
+              if (value) {
+                final snap = _snapshot;
+                if (snap != null) _maybeAutoApprove(snap);
+              }
+            },
           ),
         ],
       ),
@@ -1787,9 +2350,34 @@ class _ChatScreenState extends State<ChatScreen> {
             borderRadius: BorderRadius.circular(19),
             border: Border.all(color: VolnaColors.strokeSoft),
           ),
-          child: Row(
+          child: _recording
+              ? _recordingBar()
+              : Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
+              SizedBox(
+                width: 44,
+                height: 46,
+                child: IconButton(
+                  tooltip: 'Вложение',
+                  onPressed: connected && !_sendingAttachment
+                      ? _showAttachmentMenu
+                      : null,
+                  icon: _sendingAttachment
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        )
+                      : Icon(
+                          Icons.attach_file_rounded,
+                          size: 21,
+                          color: connected
+                              ? VolnaColors.aqua
+                              : VolnaColors.textFaint,
+                        ),
+                ),
+              ),
               Expanded(
                 child: TextField(
                   controller: _messageInput,
@@ -1875,6 +2463,39 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _recordingBar() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      child: Row(
+        children: [
+          const Icon(Icons.fiber_manual_record_rounded,
+              size: 16, color: VolnaColors.coral),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Запись голосового… ${formatDuration(_recordElapsed.inMilliseconds)}',
+              style: const TextStyle(
+                color: VolnaColors.text,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => _stopVoiceRecording(send: false),
+            child: const Text('Отмена'),
+          ),
+          const SizedBox(width: 4),
+          FilledButton.icon(
+            onPressed: () => _stopVoiceRecording(send: true),
+            icon: const Icon(Icons.send_rounded, size: 16),
+            label: const Text('Отправить'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -2225,145 +2846,6 @@ class _ChatScreenState extends State<ChatScreen> {
 }
 
 // ---------------------------------------------------------------------------
-// Диалог истории сохранённой комнаты
-// ---------------------------------------------------------------------------
-
-class _SavedHistoryDialog extends StatefulWidget {
-  const _SavedHistoryDialog({
-    required this.link,
-    required this.nickname,
-    required this.role,
-    required this.messages,
-  });
-
-  final String link;
-  final String nickname;
-  final String role;
-  final List<_ChatMessage> messages;
-
-  @override
-  State<_SavedHistoryDialog> createState() => _SavedHistoryDialogState();
-}
-
-class _SavedHistoryDialogState extends State<_SavedHistoryDialog> {
-  final ScrollController _scroll = ScrollController();
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      _scroll.jumpTo(_scroll.position.maxScrollExtent);
-    });
-  }
-
-  @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 24),
-      backgroundColor: VolnaColors.surface,
-      surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: const BorderSide(color: VolnaColors.stroke),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 660, maxHeight: 590),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: VolnaColors.aqua.withValues(alpha: 0.12),
-                    ),
-                    child: const Icon(
-                      Icons.lock_rounded,
-                      size: 17,
-                      color: VolnaColors.aqua,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  const Expanded(
-                    child: Text(
-                      'История комнаты',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        color: VolnaColors.text,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Закрыть',
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close_rounded, size: 20),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                widget.link,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: VolnaColors.textMuted,
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 3),
-              Text(
-                '${widget.nickname} · '
-                '${widget.role == 'owner' ? 'владелец' : 'участник'} · '
-                'сообщений: ${widget.messages.length}',
-                style: const TextStyle(
-                  color: VolnaColors.textFaint,
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Divider(height: 1, color: VolnaColors.strokeSoft),
-              Flexible(
-                child: widget.messages.isEmpty
-                    ? const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 44),
-                        child: Center(
-                          child: Text(
-                            'В истории пока нет сообщений',
-                            style: TextStyle(color: VolnaColors.textMuted),
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        controller: _scroll,
-                        padding: const EdgeInsets.only(top: 14),
-                        itemCount: widget.messages.length,
-                        itemBuilder: (_, index) =>
-                            _MessageBubble(message: widget.messages[index]),
-                      ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Пузырь сообщения
 // ---------------------------------------------------------------------------
 
@@ -2441,14 +2923,28 @@ class _MessageBubble extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 3),
-          SelectableText(
-            message.text,
-            style: const TextStyle(
-              fontSize: 14,
-              height: 1.38,
-              color: VolnaColors.text,
+          if (message.attachment != null) ...[
+            _AttachmentView(attachment: message.attachment!),
+            if (message.text.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              SelectableText(
+                message.text,
+                style: const TextStyle(
+                  fontSize: 14,
+                  height: 1.38,
+                  color: VolnaColors.text,
+                ),
+              ),
+            ],
+          ] else
+            SelectableText(
+              message.text,
+              style: const TextStyle(
+                fontSize: 14,
+                height: 1.38,
+                color: VolnaColors.text,
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -2485,6 +2981,410 @@ class _MessageBubble extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
+// Вложения в сообщениях
+// ---------------------------------------------------------------------------
+
+class _AttachmentView extends StatelessWidget {
+  const _AttachmentView({required this.attachment});
+
+  final _ChatAttachment attachment;
+
+  @override
+  Widget build(BuildContext context) {
+    switch (attachment.kind) {
+      case 'image':
+        return _ImageAttachment(attachment: attachment);
+      case 'voice':
+        return _VoiceAttachmentPlayer(attachment: attachment);
+      case 'video':
+        return _FileAttachmentCard(attachment: attachment, isVideo: true);
+      default:
+        return _FileAttachmentCard(attachment: attachment, isVideo: false);
+    }
+  }
+}
+
+Widget _attachmentProgress(_ChatAttachment attachment, String label) {
+  final percent = (attachment.progress * 100).round();
+  return Container(
+    width: 240,
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: VolnaColors.surfaceHigh.withValues(alpha: 0.7),
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: VolnaColors.strokeSoft),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                label,
+                style: const TextStyle(fontSize: 12, color: VolnaColors.text),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: LinearProgressIndicator(
+            value: attachment.chunks > 1 ? attachment.progress : null,
+            minHeight: 4,
+            backgroundColor: VolnaColors.surfaceSoft,
+            color: VolnaColors.aqua,
+          ),
+        ),
+        const SizedBox(height: 5),
+        Text(
+          '${attachment.received}/${attachment.chunks} частей · $percent%',
+          style: const TextStyle(fontSize: 10.5, color: VolnaColors.textFaint),
+        ),
+      ],
+    ),
+  );
+}
+
+class _ImageAttachment extends StatelessWidget {
+  const _ImageAttachment({required this.attachment});
+
+  final _ChatAttachment attachment;
+
+  @override
+  Widget build(BuildContext context) {
+    final path = attachment.path;
+    if (!attachment.complete || path == null) {
+      return _attachmentProgress(attachment, 'Загрузка изображения…');
+    }
+    final file = File(path);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        GestureDetector(
+          onTap: () => showDialog<void>(
+            context: context,
+            builder: (dialogContext) => Dialog(
+              backgroundColor: Colors.black,
+              insetPadding: const EdgeInsets.all(12),
+              child: Stack(
+                children: [
+                  InteractiveViewer(
+                    child: Center(
+                      child: Image.file(
+                        file,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => const Icon(
+                          Icons.broken_image_rounded,
+                          color: Colors.white54,
+                          size: 64,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: IconButton(
+                      icon: const Icon(Icons.close_rounded, color: Colors.white),
+                      onPressed: () => Navigator.pop(dialogContext),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: Image.file(
+              file,
+              width: 260,
+              height: 190,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => Container(
+                width: 260,
+                height: 120,
+                color: VolnaColors.surfaceSoft,
+                alignment: Alignment.center,
+                child: const Icon(
+                  Icons.broken_image_rounded,
+                  color: VolnaColors.textFaint,
+                  size: 36,
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '${attachment.name} · ${formatBytes(attachment.size)}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 11, color: VolnaColors.textFaint),
+        ),
+      ],
+    );
+  }
+}
+
+Future<void> _openAttachment(BuildContext context, String path) async {
+  try {
+    final result = await OpenFilex.open(path);
+    if (result.type != ResultType.done && context.mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('Не удалось открыть файл: ${result.message}')),
+      );
+    }
+  } catch (error) {
+    if (context.mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('Не удалось открыть файл: $error')),
+      );
+    }
+  }
+}
+
+class _FileAttachmentCard extends StatelessWidget {
+  const _FileAttachmentCard({required this.attachment, required this.isVideo});
+
+  final _ChatAttachment attachment;
+  final bool isVideo;
+
+  @override
+  Widget build(BuildContext context) {
+    final path = attachment.path;
+    final ready = attachment.complete && path != null;
+    final color = isVideo ? VolnaColors.violet : VolnaColors.amber;
+    return Container(
+      width: 260,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: VolnaColors.surfaceHigh.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: VolnaColors.strokeSoft),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  isVideo
+                      ? Icons.movie_rounded
+                      : Icons.insert_drive_file_rounded,
+                  color: color,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      attachment.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: VolnaColors.text,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${isVideo ? 'Видео' : 'Файл'} · ${formatBytes(attachment.size)}'
+                      '${ready ? '' : ' · загрузка ${(attachment.progress * 100).round()}%'}',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: VolnaColors.textFaint,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (!ready) ...[
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: attachment.progress > 0 ? attachment.progress : null,
+                minHeight: 4,
+                backgroundColor: VolnaColors.surfaceSoft,
+                color: VolnaColors.aqua,
+              ),
+            ),
+          ] else ...[
+            const SizedBox(height: 6),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: () => _openAttachment(context, path),
+                icon: Icon(
+                  isVideo
+                      ? Icons.play_circle_rounded
+                      : Icons.open_in_new_rounded,
+                  size: 16,
+                ),
+                label: Text(isVideo ? 'Открыть видео' : 'Открыть'),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _VoiceAttachmentPlayer extends StatefulWidget {
+  const _VoiceAttachmentPlayer({required this.attachment});
+
+  final _ChatAttachment attachment;
+
+  @override
+  State<_VoiceAttachmentPlayer> createState() => _VoiceAttachmentPlayerState();
+}
+
+class _VoiceAttachmentPlayerState extends State<_VoiceAttachmentPlayer> {
+  final AudioPlayer _player = AudioPlayer();
+  bool _playing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _player.onPlayerComplete.listen((_) {
+      if (mounted) setState(() => _playing = false);
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_player.dispose());
+    super.dispose();
+  }
+
+  Future<void> _toggle() async {
+    final path = widget.attachment.path;
+    if (path == null) return;
+    try {
+      if (_playing) {
+        await _player.stop();
+        if (mounted) setState(() => _playing = false);
+      } else {
+        await _player.play(DeviceFileSource(path));
+        if (mounted) setState(() => _playing = true);
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _playing = false);
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(content: Text('Не удалось воспроизвести: $error')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final attachment = widget.attachment;
+    final ready = attachment.complete && attachment.path != null;
+    return Container(
+      width: 250,
+      padding: const EdgeInsets.fromLTRB(8, 8, 10, 8),
+      decoration: BoxDecoration(
+        color: VolnaColors.surfaceHigh.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: VolnaColors.strokeSoft),
+      ),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 40,
+            height: 40,
+            child: ready
+                ? Material(
+                    color: VolnaColors.aqua.withValues(alpha: 0.16),
+                    shape: const CircleBorder(),
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      tooltip: _playing ? 'Остановить' : 'Слушать',
+                      onPressed: _toggle,
+                      icon: Icon(
+                        _playing
+                            ? Icons.stop_rounded
+                            : Icons.play_arrow_rounded,
+                        color: VolnaColors.aquaBright,
+                        size: 23,
+                      ),
+                    ),
+                  )
+                : const Padding(
+                    padding: EdgeInsets.all(10),
+                    child: CircularProgressIndicator(strokeWidth: 2.2),
+                  ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Голосовое сообщение',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: VolnaColors.text,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  ready
+                      ? (attachment.durationMs > 0
+                          ? formatDuration(attachment.durationMs)
+                          : formatBytes(attachment.size))
+                      : 'Загрузка… ${attachment.received}/${attachment.chunks}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: VolnaColors.textFaint,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!ready)
+            SizedBox(
+              width: 44,
+              child: LinearProgressIndicator(
+                value: attachment.progress > 0 ? attachment.progress : null,
+                minHeight: 4,
+                backgroundColor: VolnaColors.surfaceSoft,
+                color: VolnaColors.aqua,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Вспомогательные функции и модели данных (совпадают с JSON ядра)
 // ---------------------------------------------------------------------------
 
@@ -2493,6 +3393,67 @@ int _asInt(Object? value, [int fallback = 0]) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value) ?? fallback;
   return fallback;
+}
+
+/// Код комнаты — идентификатор звонка из ссылки
+/// `https://vk.com/<...>/call/join/<код>` (или хвост ссылки).
+/// По коду ядро само строит каноническую ссылку vk.com/call/join/<код>.
+String roomCodeFromLink(String link) {
+  final trimmed = link.trim().replaceAll(RegExp(r'/+$'), '');
+  if (trimmed.isEmpty) return '';
+  final slash = trimmed.lastIndexOf('/');
+  return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+}
+
+String mimeFromFileName(String name, String kind) {
+  final dot = name.lastIndexOf('.');
+  final ext = dot >= 0 && dot + 1 < name.length
+      ? name.substring(dot + 1).toLowerCase()
+      : '';
+  const types = <String, String>{
+    'jpg': 'image/jpeg',
+    'jpeg': 'image/jpeg',
+    'png': 'image/png',
+    'gif': 'image/gif',
+    'webp': 'image/webp',
+    'bmp': 'image/bmp',
+    'mp4': 'video/mp4',
+    'm4v': 'video/mp4',
+    'mov': 'video/quicktime',
+    'webm': 'video/webm',
+    'mp3': 'audio/mpeg',
+    'm4a': 'audio/mp4',
+    'ogg': 'audio/ogg',
+    'opus': 'audio/ogg',
+    'wav': 'audio/wav',
+    'pdf': 'application/pdf',
+    'txt': 'text/plain',
+    'zip': 'application/zip',
+  };
+  return types[ext] ??
+      switch (kind) {
+        'image' => 'image/jpeg',
+        'video' => 'video/mp4',
+        'voice' => 'audio/wav',
+        _ => 'application/octet-stream',
+      };
+}
+
+String formatBytes(int bytes) {
+  if (bytes >= 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} МБ';
+  }
+  if (bytes >= 1024) {
+    return '${(bytes / 1024).toStringAsFixed(0)} КБ';
+  }
+  return '$bytes Б';
+}
+
+String formatDuration(int ms) {
+  final total = (ms / 1000).round();
+  final minutes = total ~/ 60;
+  final seconds = total % 60;
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
 
 String _cleanError(Object error) {
@@ -2637,6 +3598,50 @@ class _Pending {
   }
 }
 
+class _ChatAttachment {
+  const _ChatAttachment({
+    required this.id,
+    required this.kind,
+    required this.name,
+    required this.mime,
+    required this.size,
+    required this.durationMs,
+    required this.complete,
+    required this.path,
+    required this.received,
+    required this.chunks,
+  });
+
+  final String id;
+  final String kind;
+  final String name;
+  final String mime;
+  final int size;
+  final int durationMs;
+  final bool complete;
+  final String? path;
+  final int received;
+  final int chunks;
+
+  double get progress =>
+      chunks <= 0 ? 0 : (received / chunks).clamp(0.0, 1.0).toDouble();
+
+  factory _ChatAttachment.fromJson(Map<String, dynamic> json) {
+    return _ChatAttachment(
+      id: json['id'] as String? ?? '',
+      kind: json['kind'] as String? ?? 'file',
+      name: json['name'] as String? ?? 'Файл',
+      mime: json['mime'] as String? ?? 'application/octet-stream',
+      size: _asInt(json['size']),
+      durationMs: _asInt(json['duration_ms']),
+      complete: json['complete'] as bool? ?? false,
+      path: json['path'] as String?,
+      received: _asInt(json['received']),
+      chunks: _asInt(json['chunks'], 1),
+    );
+  }
+}
+
 class _ChatMessage {
   const _ChatMessage({
     required this.senderId,
@@ -2644,6 +3649,7 @@ class _ChatMessage {
     required this.text,
     required this.sentAtMs,
     required this.mine,
+    this.attachment,
   });
 
   final String senderId;
@@ -2651,14 +3657,19 @@ class _ChatMessage {
   final String text;
   final int sentAtMs;
   final bool mine;
+  final _ChatAttachment? attachment;
 
   factory _ChatMessage.fromJson(Map<String, dynamic> json) {
+    final rawAttachment = json['attachment'];
     return _ChatMessage(
       senderId: json['sender_id'] as String? ?? '',
       nickname: json['nickname'] as String? ?? '',
       text: json['text'] as String? ?? '',
       sentAtMs: _asInt(json['sent_at_ms']),
       mine: json['mine'] as bool? ?? false,
+      attachment: rawAttachment is Map<String, dynamic>
+          ? _ChatAttachment.fromJson(rawAttachment)
+          : null,
     );
   }
 }

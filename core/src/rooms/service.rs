@@ -16,11 +16,14 @@
 //! * All room data is stored locally encrypted with the room password and is
 //!   deleted on disconnect.
 
+use super::attachments::{
+    self, AttachmentState, CHUNK_RAW_BYTES,
+};
 use super::crypto::{decode_b64, encode_b64, seal_signal, KeyPair};
 use super::events::{Command, Event, Message};
 use super::protocol::{
-    ChatPayload, LinkMessage, RosterEntry, SignalPayload, normalize_nickname, validate_password,
-    validate_text, PROTOCOL_VERSION,
+    AttachmentChunk, AttachmentMeta, ChatPayload, LinkMessage, RosterEntry, SignalPayload,
+    normalize_nickname, validate_password, validate_text, PROTOCOL_VERSION,
 };
 use super::room::{parse_room_link, unix_ms, RoomLink, MAX_MEMBERS};
 use super::signaling::SignalHandle;
@@ -88,6 +91,24 @@ pub struct UiMessage {
     pub text: String,
     pub sent_at_ms: u64,
     pub mine: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<UiAttachment>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct UiAttachment {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub received: u32,
+    pub chunks: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +189,7 @@ pub(super) struct ActiveSession {
     pub(super) store: Option<LocalStore>,
     pub(super) store_persisted: bool,
     pub(super) messages: Vec<UiMessage>,
+    pub(super) attachments: HashMap<String, AttachmentState>,
     pub(super) next_seq: u64,
     pub(super) phase: Phase,
     pub(super) status: Option<String>,
@@ -213,6 +235,7 @@ impl ActiveSession {
             store: None,
             store_persisted: false,
             messages: Vec::new(),
+            attachments: HashMap::new(),
             next_seq: 1,
             phase: Phase::Preparing,
             status: None,
@@ -251,6 +274,7 @@ impl ActiveSession {
             store: None,
             store_persisted: false,
             messages: Vec::new(),
+            attachments: HashMap::new(),
             next_seq: 1,
             phase: Phase::Preparing,
             status: None,
@@ -396,6 +420,25 @@ impl ChatService {
 
     pub async fn send_text(&self, text: String) -> Result<(), String> {
         self.request(|reply| Command::SendText { text, reply }).await
+    }
+
+    pub async fn send_attachment(
+        &self,
+        kind: String,
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        self.request(|reply| Command::SendAttachment {
+            kind,
+            name,
+            mime,
+            data,
+            duration_ms,
+            reply,
+        })
+        .await
     }
 
     pub async fn disconnect(&self) -> Result<(), String> {
@@ -610,7 +653,7 @@ pub(super) fn bye_bytes(reason: &str) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-/// Seal one chat message as a base64 `MGS1` frame.
+/// Seal one chat text message as a base64 `MGS1` frame.
 pub(super) fn seal_chat_frame(
     room_id: &str,
     sender_id: &str,
@@ -622,59 +665,256 @@ pub(super) fn seal_chat_frame(
     let payload = ChatPayload {
         text: text.to_owned(),
         sent_at_ms,
+        attachment: None,
     };
     let json = serde_json::to_vec(&payload)?;
     let frame = crate::rooms::frames::seal(room_id, sender_id, sequence, &json, room_key)?;
     Ok((encode_b64(&frame), sent_at_ms))
 }
 
-/// Open and validate a base64 `MGS1` frame: returns `(sender_id, sequence,
-/// text, sent_at_ms)`.
+/// Decoded plaintext of one `MGS1` chat frame.
+pub(super) struct DecodedChat {
+    pub sender_id: String,
+    pub sequence: u64,
+    pub text: String,
+    pub sent_at_ms: u64,
+    pub attachment: Option<AttachmentChunk>,
+}
+
+/// Open and validate a base64 `MGS1` frame.
 pub(super) fn decode_chat_frame(
     room_id: &str,
     room_key: &[u8; 32],
     frame_b64: &str,
-) -> Result<(String, u64, String, u64)> {
+) -> Result<DecodedChat> {
     let bytes = decode_b64(frame_b64)?;
-    let (room, sender, sequence, text) = crate::rooms::frames::open(&bytes, room_key)?;
+    let (room, sender, sequence, plain) = crate::rooms::frames::open(&bytes, room_key)?;
     if room != room_id {
         bail!("кадр относится к другой комнате");
     }
-    let (text, sent_at_ms) = match serde_json::from_slice::<ChatPayload>(&text) {
-        Ok(payload) => (payload.text, payload.sent_at_ms),
-        Err(_) => (
-            String::from_utf8(text).context("некорректный текст сообщения")?,
-            0,
-        ),
-    };
-    Ok((sender, sequence, text, sent_at_ms))
+    match serde_json::from_slice::<ChatPayload>(&plain) {
+        Ok(payload) => Ok(DecodedChat {
+            sender_id: sender,
+            sequence,
+            text: payload.text,
+            sent_at_ms: payload.sent_at_ms,
+            attachment: payload.attachment,
+        }),
+        Err(_) => Ok(DecodedChat {
+            sender_id: sender,
+            sequence,
+            text: String::from_utf8(plain).context("некорректный текст сообщения")?,
+            sent_at_ms: 0,
+            attachment: None,
+        }),
+    }
 }
 
-pub(super) fn decode_history(data: &StoredFile) -> Vec<UiMessage> {
-    let Ok(room_key) = data.room_key_bytes() else {
-        return Vec::new();
+pub(super) fn attachment_ui(room_id: &str, state: &AttachmentState) -> UiAttachment {
+    let path = if state.complete {
+        attachments::media_path(room_id, &state.meta)
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    } else {
+        None
     };
-    let mut messages = Vec::new();
+    UiAttachment {
+        id: state.meta.id.clone(),
+        kind: state.meta.kind.clone(),
+        name: state.meta.name.clone(),
+        mime: state.meta.mime.clone(),
+        size: state.meta.size,
+        duration_ms: (state.meta.kind == "voice" && state.meta.duration_ms > 0)
+            .then_some(state.meta.duration_ms),
+        complete: state.complete,
+        path,
+        received: state.received_count(),
+        chunks: state.meta.chunk_count,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IngestOutcome {
+    Rejected,
+    Text,
+    AttachmentProgress,
+    AttachmentCompleted,
+}
+
+impl IngestOutcome {
+    pub(super) fn accepted(self) -> bool {
+        self != Self::Rejected
+    }
+
+    /// Text messages and finished attachments are flushed to disk immediately;
+    /// intermediate attachment chunks are persisted only when the next full
+    /// save happens (or on completion/disconnect) to avoid rewriting the whole
+    /// encrypted store for every chunk.
+    pub(super) fn should_persist(self) -> bool {
+        matches!(self, Self::Text | Self::AttachmentCompleted)
+    }
+}
+
+/// Apply one decoded chat frame (text or attachment chunk) to the session:
+/// append it to the encrypted history, update attachment assembly and the
+/// aggregated UI message.
+pub(super) fn ingest_decoded_frame(
+    session: &mut ActiveSession,
+    frame_b64: &str,
+    decoded: DecodedChat,
+    mine: bool,
+) -> IngestOutcome {
+    if let Some(chunk) = decoded.attachment {
+        let room_id = session.room_link.room_id.clone();
+        match attachments::accept_chunk(&room_id, &mut session.attachments, &chunk) {
+            Ok((meta, complete_now)) => {
+                let already_stored = session
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| store.data.history.iter().any(|known| known == frame_b64));
+                if !already_stored
+                    && let Some(store) = session.store.as_mut()
+                {
+                    store.push_frame(frame_b64);
+                }
+                let ui = session
+                    .attachments
+                    .get(&meta.id)
+                    .map(|state| attachment_ui(&room_id, state));
+                let Some(ui) = ui else {
+                    return IngestOutcome::Rejected;
+                };
+                if let Some(existing) = session
+                    .messages
+                    .iter_mut()
+                    .find(|message| {
+                        message
+                            .attachment
+                            .as_ref()
+                            .is_some_and(|attachment| attachment.id == meta.id)
+                    })
+                {
+                    existing.attachment = Some(ui);
+                } else {
+                    let nickname = session
+                        .known_names
+                        .get(&decoded.sender_id)
+                        .cloned()
+                        .unwrap_or_else(|| decoded.sender_id.clone());
+                    session.push_message(UiMessage {
+                        sender_id: decoded.sender_id,
+                        nickname,
+                        text: String::new(),
+                        sent_at_ms: decoded.sent_at_ms,
+                        mine,
+                        attachment: Some(ui),
+                    });
+                }
+                if complete_now {
+                    IngestOutcome::AttachmentCompleted
+                } else {
+                    IngestOutcome::AttachmentProgress
+                }
+            }
+            Err(error) => {
+                crate::log_error!("[chat] часть вложения отклонена: {error:#}");
+                IngestOutcome::Rejected
+            }
+        }
+    } else {
+        let already_stored = session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.history.iter().any(|known| known == frame_b64));
+        if !already_stored
+            && let Some(store) = session.store.as_mut()
+        {
+            store.push_frame(frame_b64);
+        }
+        let nickname = session
+            .known_names
+            .get(&decoded.sender_id)
+            .cloned()
+            .unwrap_or_else(|| decoded.sender_id.clone());
+        session.push_message(UiMessage {
+            sender_id: decoded.sender_id,
+            nickname,
+            text: decoded.text,
+            sent_at_ms: decoded.sent_at_ms,
+            mine,
+            attachment: None,
+        });
+        IngestOutcome::Text
+    }
+}
+
+/// Rebuild UI messages and attachment assembly state from the encrypted
+/// history (used when a room is opened/re-entered).
+pub(super) fn rebuild_messages_from_history(
+    data: &StoredFile,
+    room_id: &str,
+    room_key: &[u8; 32],
+) -> (Vec<UiMessage>, HashMap<String, AttachmentState>) {
+    let mut messages: Vec<UiMessage> = Vec::new();
+    let mut attachments: HashMap<String, AttachmentState> = HashMap::new();
     for frame in &data.history {
-        let Ok((sender, _sequence, text, sent_at_ms)) =
-            decode_chat_frame(&data.room_id, &room_key, frame)
-        else {
+        let Ok(decoded) = decode_chat_frame(room_id, room_key, frame) else {
             continue;
         };
-        let nickname = data
-            .known_names
-            .get(&sender)
-            .cloned()
-            .unwrap_or_else(|| sender.clone());
-        messages.push(UiMessage {
-            sender_id: sender.clone(),
-            nickname,
-            text,
-            sent_at_ms,
-            mine: sender == data.member_id,
-        });
+        let mine = data.is_own(&decoded.sender_id);
+        if let Some(chunk) = &decoded.attachment {
+            let Ok((meta, _complete)) =
+                attachments::accept_chunk(room_id, &mut attachments, chunk)
+            else {
+                continue;
+            };
+            let Some(state) = attachments.get(&meta.id) else {
+                continue;
+            };
+            let ui = attachment_ui(room_id, state);
+            if let Some(existing) = messages.iter_mut().find(|message| {
+                message
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|attachment| attachment.id == meta.id)
+            }) {
+                existing.attachment = Some(ui);
+            } else {
+                let nickname = data
+                    .known_names
+                    .get(&decoded.sender_id)
+                    .cloned()
+                    .unwrap_or_else(|| decoded.sender_id.clone());
+                messages.push(UiMessage {
+                    sender_id: decoded.sender_id,
+                    nickname,
+                    text: String::new(),
+                    sent_at_ms: decoded.sent_at_ms,
+                    mine,
+                    attachment: Some(ui),
+                });
+            }
+        } else {
+            let nickname = data
+                .known_names
+                .get(&decoded.sender_id)
+                .cloned()
+                .unwrap_or_else(|| decoded.sender_id.clone());
+            messages.push(UiMessage {
+                sender_id: decoded.sender_id,
+                nickname,
+                text: decoded.text,
+                sent_at_ms: decoded.sent_at_ms,
+                mine,
+                attachment: None,
+            });
+        }
     }
-    messages
+    if messages.len() > MAX_UI_MESSAGES {
+        let excess = messages.len() - MAX_UI_MESSAGES;
+        messages.drain(..excess);
+    }
+    (messages, attachments)
 }
 
 // ---------------------------------------------------------------------------
@@ -700,7 +940,10 @@ pub fn open_saved_room_json(room_id: &str, password: &str) -> std::result::Resul
         .map_err(err_text)?
         .ok_or_else(|| "Сохранённая комната не найдена".to_owned())?;
     let data = &store.data;
-    let messages = decode_history(data);
+    let messages = data
+        .room_key_bytes()
+        .map(|key| rebuild_messages_from_history(data, &data.room_id, &key).0)
+        .unwrap_or_default();
     let payload = serde_json::json!({
         "room_id": data.room_id,
         "link": data.link,

@@ -68,6 +68,19 @@ pub async fn chat_send_text(text: String) -> anyhow::Result<()> {
         .map_err(map_err)
 }
 
+pub async fn chat_send_attachment(
+    kind: String,
+    name: String,
+    mime: String,
+    data: Vec<u8>,
+    duration_ms: u64,
+) -> anyhow::Result<()> {
+    ChatService::global()
+        .send_attachment(kind, name, mime, data, duration_ms)
+        .await
+        .map_err(map_err)
+}
+
 pub async fn chat_disconnect() -> anyhow::Result<()> {
     ChatService::global().disconnect().await.map_err(map_err)
 }

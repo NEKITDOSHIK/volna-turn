@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Encrypted rooms are relayed over VK Calls (HTTPS + WSS + TURN). -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Голосовые сообщения записываются микрофоном. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
 
     <application
         android:label="@string/app_name"

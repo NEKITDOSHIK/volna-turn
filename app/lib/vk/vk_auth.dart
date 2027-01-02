@@ -56,6 +56,10 @@ class VkAuth {
   /// Открывает окно VK. Возвращает `null` при успехе или текст ошибки.
   static Future<String?> login() async {
     if (Platform.isIOS) return _loginIos();
+    if (Platform.isAndroid) {
+      return 'Вход в VK на Android пока недоступен. '
+          'Выберите режим «Без входа в VK».';
+    }
 
     final available = await WebviewWindow.isWebviewAvailable();
     if (!available) {
