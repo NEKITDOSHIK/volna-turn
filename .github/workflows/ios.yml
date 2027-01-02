@@ -174,6 +174,8 @@ jobs:
           NOTES="$(cat <<'EOF'
           Волна — сборка для Windows и iOS.
 
+          Без входа в VK: звонок создаётся и открывается через гостевой доступ VK Teams, аккаунт VK не нужен.
+
           Windows: распакуйте volna-windows-x64.zip и запустите volna.exe (рядом должны лежать DLL и папка data).
           iOS: неподписанный volna-ios-unsigned.ipa — подпишите своим Apple ID через Sideloadly/AltStore и установите на iPhone.
 
@@ -183,5 +185,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --clobber
           else
-            gh release create "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --title "Волна $TAG" --notes "$NOTES"
+            gh release create "$TAG" dist/volna-windows-x64.zip dist/volna-ios-unsigned.ipa --title "Волна $TAG" --notes "$NOTES" --prerelease
           fi

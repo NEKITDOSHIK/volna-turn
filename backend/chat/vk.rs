@@ -356,7 +356,11 @@ impl VkApi {
     }
 }
 
-fn parse_bundle(value: &Value, conversation_id: &str, join_link: Option<String>) -> Result<CallJoin> {
+pub(super) fn parse_bundle(
+    value: &Value,
+    conversation_id: &str,
+    join_link: Option<String>,
+) -> Result<CallJoin> {
     let endpoint = value
         .get("endpoint")
         .and_then(Value::as_str)
@@ -585,7 +589,7 @@ fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("нет поля {key}"))
 }
 
-fn scalar_string(value: &Value) -> Option<String> {
+pub(super) fn scalar_string(value: &Value) -> Option<String> {
     value
         .as_str()
         .map(str::to_owned)

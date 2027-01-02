@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/rust_bridge.dart';
-import '../services/vk_auth.dart';
 import '../src/rust/api/chat.dart';
 import '../theme/volna_theme.dart';
 import '../widgets/volna_ui.dart';
@@ -39,8 +38,6 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _polling = false;
   bool _busy = false;
   bool _sending = false;
-  bool _vkBusy = false;
-  bool _vkLoggedIn = false;
   bool _showCreatePassword = false;
   bool _showJoinPassword = false;
   int _formTab = 0;
@@ -93,7 +90,6 @@ class _ChatScreenState extends State<ChatScreen> {
       _rustFailed = false;
       _bootError = '';
     });
-    await _refreshVkStatus();
     await _refreshSavedRooms();
     await _poll();
     if (!mounted) return;
@@ -158,107 +154,6 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // Аккаунт VK
-  // -------------------------------------------------------------------------
-
-  Future<void> _refreshVkStatus() async {
-    final has = await VkAuth.has();
-    if (mounted) setState(() => _vkLoggedIn = has);
-  }
-
-  Future<bool> _loginVk() async {
-    if (_vkBusy) return false;
-    setState(() => _vkBusy = true);
-    final error = await VkAuth.login();
-    if (!mounted) return false;
-    setState(() => _vkBusy = false);
-    await _refreshVkStatus();
-    if (error != null) {
-      _showMessage('Не удалось войти в VK: $error');
-      return false;
-    }
-    final notice = VkAuth.lastNotice;
-    _showMessage(
-      notice == null ? 'Вход в VK выполнен' : 'Вход в VK выполнен. $notice',
-    );
-    return true;
-  }
-
-  Future<void> _logoutVk() async {
-    if (_vkBusy) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Выйти из аккаунта VK?'),
-        content: const Text(
-          'Сохранённый токен VK будет удалён с этого устройства. '
-          'Чтобы снова создавать комнаты и подключаться к ним, понадобится '
-          'повторный вход в VK. Активная комната продолжит работать до отключения.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: VolnaColors.coral,
-              foregroundColor: const Color(0xFF1C0509),
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Выйти'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    setState(() => _vkBusy = true);
-    final ok = await VkAuth.delete();
-    if (!mounted) return;
-    setState(() => _vkBusy = false);
-    await _refreshVkStatus();
-    _showMessage(
-      ok
-          ? 'Вы вышли из VK'
-          : 'Не удалось полностью удалить данные входа VK с устройства',
-    );
-  }
-
-  Future<String?> _ensureVkToken() async {
-    final existing = await VkAuth.get();
-    if (existing != null && existing.trim().isNotEmpty) {
-      return existing.trim();
-    }
-    if (!mounted) return null;
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Нужен вход в VK'),
-        content: const Text(
-          'С декабря 2026 VK отключил анонимное подключение к звонкам '
-          '(ошибка 960), поэтому комнаты работают только через ваш аккаунт VK. '
-          'Войти сейчас?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Войти в VK'),
-          ),
-        ],
-      ),
-    );
-    if (accepted != true || !mounted) return null;
-    final ok = await _loginVk();
-    if (!ok) return null;
-    final token = await VkAuth.get();
-    return (token != null && token.trim().isNotEmpty) ? token.trim() : null;
-  }
-
-  // -------------------------------------------------------------------------
   // Действия
   // -------------------------------------------------------------------------
 
@@ -275,12 +170,10 @@ class _ChatScreenState extends State<ChatScreen> {
       _showMessage('Пароль должен быть не короче 4 символов');
       return;
     }
-    final token = await _ensureVkToken();
-    if (token == null || !mounted) return;
     setState(() => _busy = true);
     try {
       await chatCreateRoom(
-        accessToken: token,
+        accessToken: '',
         link: link.isEmpty ? null : link,
         nickname: nickname,
         password: password,
@@ -311,12 +204,10 @@ class _ChatScreenState extends State<ChatScreen> {
       _showMessage('Пароль должен быть не короче 4 символов');
       return;
     }
-    final token = await _ensureVkToken();
-    if (token == null || !mounted) return;
     setState(() => _busy = true);
     try {
       await chatJoinRoom(
-        accessToken: token,
+        accessToken: '',
         link: link,
         nickname: nickname,
         password: password,
@@ -610,7 +501,7 @@ class _ChatScreenState extends State<ChatScreen> {
           children: [
             _brandHeader(),
             const SizedBox(height: 12),
-            _vkCard(),
+            _accessCard(),
             const SizedBox(height: 12),
             _heroCard(),
             const SizedBox(height: 12),
@@ -633,7 +524,7 @@ class _ChatScreenState extends State<ChatScreen> {
             children: [
               _brandHeader(),
               const SizedBox(height: 14),
-              _vkCard(),
+              _accessCard(),
               const SizedBox(height: 14),
               Expanded(child: _savedPanel()),
             ],
@@ -699,8 +590,8 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _vkCard() {
-    final color = _vkLoggedIn ? VolnaColors.aqua : VolnaColors.amber;
+  Widget _accessCard() {
+    const color = VolnaColors.aqua;
     return VolnaCard(
       padding: const EdgeInsets.all(14),
       child: Column(
@@ -716,18 +607,16 @@ class _ChatScreenState extends State<ChatScreen> {
                   color: color.withValues(alpha: 0.13),
                   border: Border.all(color: color.withValues(alpha: 0.35)),
                 ),
-                child: Icon(
-                  _vkLoggedIn
-                      ? Icons.verified_user_rounded
-                      : Icons.person_add_alt_1_rounded,
+                child: const Icon(
+                  Icons.shield_rounded,
                   size: 18,
                   color: color,
                 ),
               ),
               const SizedBox(width: 10),
-              Expanded(
+              const Expanded(
                 child: Text(
-                  _vkLoggedIn ? 'VK подключён' : 'Нужен вход в VK',
+                  'Без входа в VK',
                   style: TextStyle(
                     fontWeight: FontWeight.w800,
                     fontSize: 14,
@@ -735,49 +624,13 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
               ),
-              if (_vkBusy)
-                const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2.2),
-                )
-              else if (_vkLoggedIn)
-                TextButton.icon(
-                  onPressed: _logoutVk,
-                  style: TextButton.styleFrom(
-                    foregroundColor: VolnaColors.textMuted,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: const Icon(Icons.logout_rounded, size: 15),
-                  label: const Text('Выйти', style: TextStyle(fontSize: 12.5)),
-                )
-              else
-                FilledButton(
-                  onPressed: _loginVk,
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    textStyle: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  child: const Text('Войти'),
-                ),
             ],
           ),
           const SizedBox(height: 10),
-          Text(
-            _vkLoggedIn
-                ? 'Звонок идёт с вашего аккаунта VK. Пароль комнаты в VK не передаётся.'
-                : 'С декабря 2026 VK не пускает в звонки без аккаунта (ошибка 960). Войдите, чтобы создавать комнаты и подключаться.',
-            style: const TextStyle(
+          const Text(
+            'Комнаты работают через гостевой доступ VK Teams: аккаунт VK, '
+            'логин и пароль не нужны. Пароль комнаты в VK не передаётся.',
+            style: TextStyle(
               color: VolnaColors.textMuted,
               fontSize: 12,
               height: 1.4,
@@ -1010,9 +863,9 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               const SizedBox(height: 9),
               const Text(
-                'Личные и групповые чаты, которые идут через обычный VK-звонок. '
-                'Сообщения шифруются на устройствах участников — VK видит '
-                'только зашифрованные пакеты.',
+                'Личные и групповые чаты через VK-звонок — без входа в VK, '
+                'через гостевой доступ VK Teams. Сообщения шифруются на '
+                'устройствах участников — VK видит только зашифрованные пакеты.',
                 style: TextStyle(
                   color: VolnaColors.textMuted,
                   fontSize: 13.5,
@@ -1038,6 +891,11 @@ class _ChatScreenState extends State<ChatScreen> {
                     label: 'без VPN',
                     color: VolnaColors.amber,
                     icon: Icons.bolt_rounded,
+                  ),
+                  VolnaPill(
+                    label: 'без входа в VK',
+                    color: VolnaColors.aquaBright,
+                    icon: Icons.shield_rounded,
                   ),
                 ],
               ),
@@ -1206,7 +1064,7 @@ class _ChatScreenState extends State<ChatScreen> {
         label: 'Ссылка на VK-звонок (необязательно)',
         hint: 'https://vk.com/call/join/…',
         helper:
-            'Можно вставить ссылку на существующий звонок — вход в VK всё равно нужен. Оставьте пустым: новый звонок создастся автоматически, а ссылка появится в комнате.',
+            'Можно вставить ссылку на существующий звонок. Оставьте пустым: новый звонок создастся автоматически через VK Teams, а ссылка появится в комнате.',
         action: TextInputAction.done,
         onSubmitted: (_) => _createRoom(),
       ),
@@ -1308,7 +1166,7 @@ class _ChatScreenState extends State<ChatScreen> {
         VolnaColors.aqua,
       ),
       (
-        'Нужен вход в VK: с декабря 2026 VK отключил анонимное подключение к звонкам (ошибка 960).',
+        'Вход в VK не нужен: звонок создаётся и открывается через гостевой доступ VK Teams.',
         VolnaColors.amber,
       ),
       (
@@ -2022,7 +1880,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _emptyMessages(String phase) {
     final text = switch (phase) {
-      'preparing' => 'Подключение к VK-звонку…',
+      'preparing' => 'Подключение к звонку через VK Teams…',
       'waiting_approval' =>
         'Заявка отправлена. Ждём, пока владелец комнаты подтвердит вход…',
       'connecting' => 'Подтверждение получено, устанавливаем соединение…',

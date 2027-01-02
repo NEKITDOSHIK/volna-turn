@@ -13,6 +13,7 @@ use super::protocol::{PROTOCOL_VERSION, SignalPayload, approval_aad};
 use super::room::{parse_room_link, unix_ms};
 use super::signaling::{SignalHandle, connect as connect_signaling};
 use super::store::{LocalStore, Role, StoredFile};
+use super::teams::TeamsApi;
 use super::turn_link::{allocate_relay, spawn_link};
 use super::vk::VkApi;
 use anyhow::{Context, Result, anyhow};
@@ -69,6 +70,8 @@ where
 
 /// Owner room creation: optionally create a VK call (when `link_input` is
 /// empty), join it, connect VK signaling and persist the encrypted room file.
+/// Without a VK account token the call is created/joined through the VK Teams
+/// guest flow, so the owner never has to log in to VK.
 pub struct OwnerJob {
     pub generation: u64,
     pub access_token: String,
@@ -92,35 +95,53 @@ async fn prepare_owner_inner(
     job: &OwnerJob,
     tx: &mpsc::UnboundedSender<Message>,
 ) -> Result<OwnerPrepared> {
-    let api = VkApi::new()?;
     let token = job.access_token.trim();
     let token = (!token.is_empty()).then_some(token);
     let (call, link) = match job.link_input.as_deref() {
         Some(input) => {
             let parsed = parse_room_link(input)?;
-            // Joining an existing call works anonymously (like vk-turn-proxy).
-            let call = api
-                .join_by_link_any(token, &parsed.join_hash)
-                .await
-                .context("не удалось подключиться к VK-звонку по ссылке")?;
-            crate::log_error!("[chat] владелец подключился к VK-звонку по ссылке");
-            (call, parsed)
-        }
-        None => {
-            let Some(token) = token else {
-                return Err(anyhow!(
-                    "для создания нового VK-звонка нужен вход в VK — войдите в VK или вставьте ссылку на существующий звонок"
-                ));
+            // Joining an existing call works without a VK account: with a VK
+            // token through VK Calls, otherwise through VK Teams guest access.
+            let call = match token {
+                Some(token) => VkApi::new()?
+                    .join_by_link_any(Some(token), &parsed.join_hash)
+                    .await
+                    .context("не удалось подключиться к VK-звонку по ссылке")?,
+                None => TeamsApi::new()?
+                    .join_call(&parsed.join_hash)
+                    .await
+                    .context("не удалось подключиться к звонку через VK Teams")?,
             };
-            let call = api.create_call(token).await?;
-            let raw = call
-                .join_link
-                .clone()
-                .context("VK не вернул ссылку на созданный звонок")?;
-            let parsed = parse_room_link(&raw)?;
-            crate::log_error!("[chat] владелец создал VK-звонок");
+            crate::log_error!("[chat] владелец подключился к звонку по ссылке");
             (call, parsed)
         }
+        None => match token {
+            Some(token) => {
+                let call = VkApi::new()?.create_call(token).await?;
+                let raw = call
+                    .join_link
+                    .clone()
+                    .context("VK не вернул ссылку на созданный звонок")?;
+                let parsed = parse_room_link(&raw)?;
+                crate::log_error!("[chat] владелец создал звонок через аккаунт VK");
+                (call, parsed)
+            }
+            None => {
+                let call = TeamsApi::new()?
+                    .create_call()
+                    .await
+                    .context("не удалось создать звонок через VK Teams")?;
+                let raw = call
+                    .join_link
+                    .clone()
+                    .context("VK Teams не вернул ссылку на созданный звонок")?;
+                let parsed = parse_room_link(&raw)?;
+                crate::log_error!(
+                    "[chat] владелец создал звонок через VK Teams (без входа в VK)"
+                );
+                (call, parsed)
+            }
+        },
     };
     let (signal, owner_signal_id) = tokio::time::timeout(
         SIGNALING_TIMEOUT,
@@ -200,15 +221,21 @@ async fn prepare_guest_inner(
     tx: &mpsc::UnboundedSender<Message>,
 ) -> Result<GuestPrepared> {
     let link = parse_room_link(&job.link_input)?;
-    let api = VkApi::new()?;
-    // Guests never need a VK account: anonymous call join (vk-turn-proxy path).
+    // Guests never need a VK account: without a VK token the call is joined
+    // through the VK Teams guest flow.
     let token = job.access_token.trim();
     let token = (!token.is_empty()).then_some(token);
-    let call = api
-        .join_by_link_any(token, &link.join_hash)
-        .await
-        .context("не удалось подключиться к VK-звонку по ссылке")?;
-    crate::log_error!("[chat] гость подключился к VK-звонку по ссылке");
+    let call = match token {
+        Some(token) => VkApi::new()?
+            .join_by_link_any(Some(token), &link.join_hash)
+            .await
+            .context("не удалось подключиться к VK-звонку по ссылке")?,
+        None => TeamsApi::new()?
+            .join_call(&link.join_hash)
+            .await
+            .context("не удалось подключиться к звонку через VK Teams")?,
+    };
+    crate::log_error!("[chat] гость подключился к звонку по ссылке");
 
     let password = job.password.clone();
     let room_id = link.room_id.clone();

@@ -1,7 +1,7 @@
 name: volna
 description: "Волна — зашифрованный мессенджер через VK-звонок."
 publish_to: 'none'
-version: 1.0.0+1
+version: 0.3.0+3
 
 environment:
   sdk: ^3.12.2

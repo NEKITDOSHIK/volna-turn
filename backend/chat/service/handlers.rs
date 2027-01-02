@@ -105,14 +105,8 @@ impl Director {
             Some(input) => Some(parse_room_link(input).map_err(err_text)?),
             None => None,
         };
-        // A brand-new VK call can only be created by a logged-in account;
-        // a room built on an existing call link works anonymously.
-        if parsed.is_none() && access_token.is_empty() {
-            return Err(
-                "Для создания нового VK-звонка нужен вход в VK. Войдите в VK или вставьте ссылку на существующий звонок."
-                    .to_owned(),
-            );
-        }
+        // A new call is created through the VK Teams guest flow when no VK
+        // account token is supplied, so no VK login is required.
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
         let owner_id = format!("owner-{}", random_hex(8));
@@ -129,7 +123,7 @@ impl Director {
         ));
         if let Some(session) = self.session.as_mut() {
             session.owner_nickname = session.nickname.clone();
-            session.status = Some("Создание комнаты и подключение к VK…".to_owned());
+            session.status = Some("Создание комнаты через VK Teams…".to_owned());
         }
         tokio::spawn(run_prepare_owner(
             OwnerJob {
@@ -170,7 +164,7 @@ impl Director {
             nickname.clone(),
             instance_id.clone(),
         );
-        session.status = Some("Подключение к VK-звонку…".to_owned());
+        session.status = Some("Подключение к звонку через VK Teams…".to_owned());
         self.session = Some(session);
         tokio::spawn(run_prepare_guest(
             GuestJob {

@@ -27,16 +27,21 @@
   историю сообщений от владельца.
 - **«Отключиться» стирает данные.** Выход из комнаты удаляет все её локальные
   данные с устройства; для повторного входа снова нужен пароль.
-- **Вход в VK.** С декабря 2026 VK отключил анонимное подключение к звонкам
-  (`API 960: Call requires auth: anonymous calls are disabled`), поэтому для
-  создания комнаты и входа в неё нужен аккаунт VK.
+- **Работа без входа в VK.** Аккаунт VK не нужен: звонок создаётся и
+  открывается через гостевой доступ VK Teams (`u.myteam.vmailru.net` +
+  `calls.okcdn.ru`), как в WDTT-Plus v22. Гостевой доступ хранится локально в
+  зашифрованном кэше; действуют локальные ограничения частоты попыток.
 
 ## Как это работает
 
-1. Приложение входит в VK через OAuth-окно WebView и получает токен.
-2. По токену запрашивается TURN-доступ к VK-звонку:
-   `messages.getCallToken` → `auth.anonymLogin` → `vchat.startConversation`
-   (владелец) или `vchat.joinConversationByLink` (участник).
+1. Приложение получает анонимный гостевой доступ VK Teams:
+   `rapi/auth/guest` → `wim/aim/startSession` → `rapi/okcalls/getAuthToken`
+   → `auth.anonymLogin` с ключом приложения VK Teams. Личный аккаунт VK,
+   OAuth и cookies не используются.
+2. Через гостевую сессию запрашивается VK-звонок и TURN-доступ:
+   `vchat.startConversation` (владелец, с `createJoinLink`) или
+   `vchat.joinConversationByLink` (участник) — оба участника попадают в один
+   и тот же звонок, а владелец получает ссылку `vk.com/call/join/<hash>`.
 3. Сигналинг идёт через VK Calls WebSocket (`custom-data`) запечатанными
    конвертами; данные — через TURN-ретрансляторы VK (relay-to-relay).
 4. Владелец — центр звезды: он подтверждает заявки, рассылает участникам
@@ -45,10 +50,9 @@
 
 ## Требования
 
-- Windows 10/11 x64 — Microsoft Edge WebView2 Runtime (для окна входа VK).
-- iPhone или iPad с iOS/iPadOS 15.0+ — вход в VK открывается в нативном
-  WKWebView.
-- Аккаунт VK.
+- Windows 10/11 x64.
+- iPhone или iPad с iOS/iPadOS 15.0+.
+- Аккаунт VK не требуется — достаточно интернет-соединения.
 - Для сборки под Windows: Flutter SDK (Dart 3.12+), Rust 1.97+,
   Visual Studio 2022 с рабочей нагрузкой C++.
 - Для сборки под iOS: macOS с Xcode 16+, CocoaPods, Flutter SDK, Rust 1.97+
@@ -87,10 +91,11 @@ flutter build ipa --release
   статическую библиотеку `librust_lib_frontend.a` (флаг `-force_load`).
   При первой сборке Cargo скачает и скомпилирует зависимости, включая
   `aws-lc-sys` (нужен CMake).
-- Вход в VK на iOS — нативный `WKWebView` (`VolnaVkAuth` в
+- Необязательный запасной OAuth-вход VK (в текущем интерфейсе не
+  используется) на iOS — нативный `WKWebView` (`VolnaVkAuth` в
   `ios/Runner/AppDelegate.swift`), общается с Dart по каналу
-  `ru.volna/vk_auth`; логика разбора колбэка и сохранения токена общая с
-  десктопом. Токен хранится в Keychain через `flutter_secure_storage`.
+  `ru.volna/vk_auth`; токен хранится в Keychain через `flutter_secure_storage`.
+  Основной режим — гостевой доступ VK Teams — работает без входа в VK.
 - Интерфейс адаптивный: при ширине меньше 900 логических пикселей лобби и
   комната перестраиваются в одну колонку, а участники и заявки открываются
   вкладкой.
@@ -109,13 +114,13 @@ flutter build ipa --release
 - `volna-ios-unsigned.ipa` — неподписанный IPA для iPhone/iPad (iOS 15+).
 
 Артефакты обоих запусков доступны на вкладке **Actions** после завершения
-сборки. Для создания релиза достаточно запушить тег вида `v0.2` — workflow
-соберёт Windows и iOS и создаст (или обновит) GitHub Release `Волна v0.2`
+сборки. Для создания релиза достаточно запушить тег вида `v0.3` — workflow
+соберёт Windows и iOS и создаст (или обновит) GitHub Release `Волна v0.3`
 с обоими файлами в разделе **Releases**:
 
 ```bash
-git tag v0.2
-git push origin v0.2
+git tag v0.3
+git push origin v0.3
 ```
 
 Для создания релиза у workflow должно быть право записи: в репозитории
@@ -156,9 +161,12 @@ flutter test
   несекретными метаданными для списка в лобби.
 - iOS: зашифрованные комнаты —
   `<песочница приложения>/Library/Application Support/Volna/chat/<room_id>/room.enc`.
-- Данные входа VK: защищённое хранилище ОС (на iOS — Keychain; резервный
-  файл `%APPDATA%\Volna\vk_token` есть только на десктопе), данные WebView2 —
-  `%LOCALAPPDATA%\Volna\vk_auth_data`.
+- Гостевой доступ VK Teams: зашифрованный кэш `.vk_teams_cache.enc` и
+  локальный ключ `.vk_teams_key.bin` в каталоге данных чата (на Windows —
+  `%LOCALAPPDATA%\Volna\chat`, на iOS — `Library/Application Support/Volna/chat`).
+- Необязательный OAuth-вход VK (если используется запасной путь): защищённое
+  хранилище ОС (на iOS — Keychain; резервный файл `%APPDATA%\Volna\vk_token`
+  есть только на десктопе), данные WebView2 — `%LOCALAPPDATA%\Volna\vk_auth_data`.
 - Токен VK, пароль комнаты и ключ комнаты не передаются в VK и не попадают в
   открытом виде на диск.
 
@@ -185,7 +193,10 @@ frontend/                Flutter-интерфейс «Волны»
 
 ## Ограничения
 
-- Нужен вход в VK (анонимные звонки VK отключены).
+- Вход в VK не нужен: используется гостевой доступ VK Teams. Локальные
+  ограничения — до 40 попыток создания звонка за 10 минут и не чаще одной
+  попытки в 2 секунды; после неоднозначной ошибки сети повтор возможен через
+  минуту.
 - TURN-аллокации только по IPv4; IPv6-адреса TURN отклоняются.
 - На двух участников VK обычно выбирает прямую топологию, на трёх и более —
   серверную (SFU).
