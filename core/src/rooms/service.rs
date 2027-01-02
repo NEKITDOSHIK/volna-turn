@@ -86,6 +86,8 @@ pub struct UiMember {
     pub online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -249,6 +251,8 @@ pub(super) struct ActiveSession {
     pub(super) read_sent: HashSet<String>,
     /// Member id -> compressed avatar JPEG (base64).
     pub(super) avatars: BTreeMap<String, String>,
+    /// Member id -> short profile description.
+    pub(super) bios: BTreeMap<String, String>,
     /// Mesh reconnect backoff: peer id -> (next attempt, current delay secs).
     pub(super) peer_retry: HashMap<String, (Instant, u64)>,
     pub(super) members: Vec<RosterEntry>,
@@ -314,6 +318,7 @@ impl ActiveSession {
             typing: HashMap::new(),
             read_sent: HashSet::new(),
             avatars: BTreeMap::new(),
+            bios: BTreeMap::new(),
             peer_retry: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
@@ -370,6 +375,7 @@ impl ActiveSession {
             typing: HashMap::new(),
             read_sent: HashSet::new(),
             avatars: BTreeMap::new(),
+            bios: BTreeMap::new(),
             peer_retry: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
@@ -698,6 +704,11 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
                 .avatars
                 .get(&entry.id)
                 .filter(|avatar| !avatar.trim().is_empty())
+                .cloned(),
+            bio: session
+                .bios
+                .get(&entry.id)
+                .filter(|bio| !bio.trim().is_empty())
                 .cloned(),
         })
         .collect();

@@ -6,19 +6,29 @@ import 'package:path_provider/path_provider.dart';
 
 /// Локальный профиль пользователя: ник и аватар (base64 JPEG 128 px).
 class UserProfile {
-  const UserProfile({this.nickname = '', this.avatar = ''});
+  const UserProfile({
+    this.nickname = '',
+    this.avatar = '',
+    this.bio = '',
+  });
 
   final String nickname;
   final String avatar;
+  final String bio;
 
   bool get isConfigured => nickname.trim().isNotEmpty;
 
-  Map<String, dynamic> toJson() => {'nickname': nickname, 'avatar': avatar};
+  Map<String, dynamic> toJson() => {
+        'nickname': nickname,
+        'avatar': avatar,
+        'bio': bio,
+      };
 
   factory UserProfile.fromJson(Map<String, dynamic> json) {
     return UserProfile(
       nickname: json['nickname'] as String? ?? '',
       avatar: json['avatar'] as String? ?? '',
+      bio: json['bio'] as String? ?? '',
     );
   }
 }

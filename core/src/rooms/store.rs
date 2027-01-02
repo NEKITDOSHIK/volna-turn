@@ -67,6 +67,9 @@ pub struct StoredFile {
     /// Member id -> compressed avatar JPEG (base64).
     #[serde(default)]
     pub avatars: BTreeMap<String, String>,
+    /// Member id -> short profile description.
+    #[serde(default)]
+    pub bios: BTreeMap<String, String>,
 }
 
 impl StoredFile {
@@ -402,6 +405,7 @@ mod tests {
             member_key: String::new(),
             nickname_owners: BTreeMap::new(),
             avatars: BTreeMap::new(),
+            bios: BTreeMap::new(),
         }
     }
 

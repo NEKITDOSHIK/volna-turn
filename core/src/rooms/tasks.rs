@@ -241,6 +241,7 @@ async fn prepare_owner_inner(
                 member_key: String::new(),
                 nickname_owners: BTreeMap::new(),
                 avatars: BTreeMap::new(),
+                bios: BTreeMap::new(),
             },
         };
         // Persisting happens in the director only once the prepared room is
@@ -339,6 +340,7 @@ async fn prepare_guest_inner(
                         member_key: member_key.clone(),
                         nickname_owners: previous.nickname_owners,
                         avatars: previous.avatars,
+                        bios: previous.bios,
                     }
                 }
                 None => StoredFile {
@@ -359,6 +361,7 @@ async fn prepare_guest_inner(
                     member_key,
                     nickname_owners: BTreeMap::new(),
                     avatars: BTreeMap::new(),
+                    bios: BTreeMap::new(),
                 },
             };
             let store = LocalStore::create(&password, data);

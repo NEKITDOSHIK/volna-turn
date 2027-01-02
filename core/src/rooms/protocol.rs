@@ -110,6 +110,9 @@ pub enum LinkMessage {
         /// Member id -> compressed avatar JPEG (base64).
         #[serde(default)]
         avatars: BTreeMap<String, String>,
+        /// Member id -> short profile description.
+        #[serde(default)]
+        bios: BTreeMap<String, String>,
     },
     History {
         v: u8,
@@ -132,6 +135,8 @@ pub enum LinkMessage {
         nickname_owners: BTreeMap<String, String>,
         #[serde(default)]
         avatars: BTreeMap<String, String>,
+        #[serde(default)]
+        bios: BTreeMap<String, String>,
     },
     Chat {
         v: u8,

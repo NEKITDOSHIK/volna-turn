@@ -292,6 +292,7 @@ impl Director {
                 member_key: String::new(),
                 nickname_owners: BTreeMap::new(),
                 avatars: BTreeMap::new(),
+                bios: BTreeMap::new(),
             });
             if file.member_key.trim().is_empty() && !identity_key.trim().is_empty() {
                 file.member_key = identity_key;
@@ -888,12 +889,34 @@ impl Director {
                         changed = true;
                     }
                 }
+                if let Some(raw_bio) = value.get("bio").and_then(|v| v.as_str()) {
+                    let trimmed = raw_bio.trim();
+                    if trimmed.chars().count() > 200 {
+                        return Err(
+                            "Описание профиля слишком длинное (максимум 200 символов)"
+                                .to_owned(),
+                        );
+                    }
+                    if trimmed.is_empty() {
+                        if session.bios.remove(&session.member_id).is_some() {
+                            changed = true;
+                        }
+                    } else if session.bios.get(&session.member_id).map(String::as_str)
+                        != Some(trimmed)
+                    {
+                        session
+                            .bios
+                            .insert(session.member_id.clone(), trimmed.to_owned());
+                        changed = true;
+                    }
+                }
                 if changed {
                     if let Some(store) = session.store.as_mut() {
                         store.data.nickname = session.nickname.clone();
                         store.data.known_names = session.known_names.clone();
                         store.data.nickname_owners = session.nickname_owners.clone();
                         store.data.avatars = session.avatars.clone();
+                        store.data.bios = session.bios.clone();
                     }
                     broadcast_room_state(session, None);
                     persist_session_store(session);
@@ -1305,6 +1328,11 @@ impl Director {
                     .as_ref()
                     .map(|store| store.data.avatars.clone())
                     .unwrap_or_default();
+                session.bios = session
+                    .store
+                    .as_ref()
+                    .map(|store| store.data.bios.clone())
+                    .unwrap_or_default();
                 session.nickname_owners.insert(
                     session.nickname.trim().to_lowercase(),
                     session.member_id.clone(),
@@ -1511,6 +1539,7 @@ impl Director {
             banned_keys: session.banned_keys.clone(),
             nickname_owners: session.nickname_owners.clone(),
             avatars: session.avatars.clone(),
+            bios: session.bios.clone(),
         };
         let history = session
             .store
@@ -2602,6 +2631,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
             banned_keys,
             nickname_owners,
             avatars,
+            bios,
         } => {
             if v != PROTOCOL_VERSION
                 || session.role != Role::Guest
@@ -2623,6 +2653,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
                 banned_keys,
                 nickname_owners,
                 avatars,
+                bios,
             ) {
                 LinkOutcome::Joined
             } else {
@@ -2644,6 +2675,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
             banned_keys,
             nickname_owners,
             avatars,
+            bios,
         } => {
             if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
                 apply_room_state(
@@ -2655,6 +2687,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
                     banned_keys,
                     nickname_owners,
                     avatars,
+                    bios,
                 );
             }
             LinkOutcome::Continue
@@ -3016,6 +3049,7 @@ fn save_room_state(session: &mut ActiveSession) {
         store.data.nickname_owners = session.nickname_owners.clone();
         store.data.known_names = session.known_names.clone();
         store.data.avatars = session.avatars.clone();
+        store.data.bios = session.bios.clone();
     }
 }
 
@@ -3092,6 +3126,7 @@ fn broadcast_room_state(session: &ActiveSession, except: Option<&str>) {
         banned_keys: session.banned_keys.clone(),
         nickname_owners: session.nickname_owners.clone(),
         avatars: session.avatars.clone(),
+        bios: session.bios.clone(),
     };
     for (peer_id, state) in session.peer_links.iter() {
         if except == Some(peer_id.as_str()) {
@@ -3112,6 +3147,7 @@ fn apply_room_state(
     banned_keys: Vec<String>,
     nickname_owners: BTreeMap<String, String>,
     avatars: BTreeMap<String, String>,
+    bios: BTreeMap<String, String>,
 ) {
     if roster.is_empty() {
         return;
@@ -3200,6 +3236,14 @@ fn apply_room_state(
         }
         if session.members.iter().any(|entry| entry.id == id) {
             session.avatars.insert(id, avatar);
+        }
+    }
+    for (id, bio) in bios {
+        if bio.trim().is_empty() {
+            continue;
+        }
+        if session.members.iter().any(|entry| entry.id == id) {
+            session.bios.insert(id, bio);
         }
     }
     if has_owner {
@@ -3594,6 +3638,7 @@ fn guest_on_welcome(
     banned_keys: Vec<String>,
     nickname_owners: BTreeMap<String, String>,
     avatars: BTreeMap<String, String>,
+    bios: BTreeMap<String, String>,
 ) -> bool {
     if v != PROTOCOL_VERSION || session.role != Role::Guest {
         return false;
@@ -3668,6 +3713,11 @@ fn guest_on_welcome(
             session.avatars.insert(id, avatar);
         }
     }
+    for (id, bio) in bios {
+        if !bio.trim().is_empty() && session.members.iter().any(|entry| entry.id == id) {
+            session.bios.insert(id, bio);
+        }
+    }
     let member_key = session
         .store
         .as_ref()
@@ -3689,6 +3739,7 @@ fn guest_on_welcome(
         store.data.banned_keys = session.banned_keys.clone();
         store.data.nickname_owners = session.nickname_owners.clone();
         store.data.avatars = session.avatars.clone();
+        store.data.bios = session.bios.clone();
         store.data.mark_own(&session.member_id.clone());
     }
     session.refresh_peer_keys();
@@ -4261,6 +4312,7 @@ mod tests {
             String::new(),
             Vec::new(),
             Vec::new(),
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
         );

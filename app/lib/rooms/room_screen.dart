@@ -39,6 +39,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final TextEditingController _messageInput = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
   final TextEditingController _profileNicknameCtrl = TextEditingController();
+  final TextEditingController _profileBioCtrl = TextEditingController();
 
   Timer? _pollTimer;
   bool _rustReady = false;
@@ -76,6 +77,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // Локальный профиль и личные чаты.
   String _profileNickname = '';
   String _profileAvatar = '';
+  String _profileBio = '';
   int _savedTab = 0;
   String _pendingPersonalMode = '';
   String _pendingPersonalPassword = '';
@@ -123,6 +125,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _inputFocus.dispose();
     _messageInput.dispose();
     _profileNicknameCtrl.dispose();
+    _profileBioCtrl.dispose();
     super.dispose();
   }
 
@@ -133,7 +136,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       setState(() {
         _profileNickname = ProfileStore.profile.nickname;
         _profileAvatar = ProfileStore.profile.avatar;
+        _profileBio = ProfileStore.profile.bio;
         _profileNicknameCtrl.text = _profileNickname;
+        _profileBioCtrl.text = _profileBio;
       });
     }
     if (!mounted) return;
@@ -653,6 +658,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _showMessage('Пароль должен быть не короче 4 символов');
       return;
     }
+    await _disconnectForSwitch();
+    if (!mounted) return;
     final token = await _ensureAccessToken();
     if (token == null || !mounted) return;
     setState(() => _busy = true);
@@ -723,6 +730,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     final nick = await _ensureProfileNickname();
     if (nick == null || nick.isEmpty || !mounted) return;
+    await _disconnectForSwitch();
+    if (!mounted) return;
     final token = await _ensureAccessToken();
     if (token == null || !mounted) return;
     setState(() => _busy = true);
@@ -1199,6 +1208,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// Закрывает текущее подключение перед созданием/входом в другой чат.
+  /// Раньше Rust отклонял создание новой комнаты, пока открыта старая;
+  /// теперь переключение происходит автоматически.
+  Future<void> _disconnectForSwitch() async {
+    final snap = _snapshot;
+    if (snap == null || snap.phase == 'idle' || snap.phase == 'failed') return;
+    try {
+      await chatDisconnect();
+    } catch (_) {}
+    _minimized = false;
+    _roomPassword = '';
+    _replyingTo = null;
+    _stopTyping();
+    _lastReadIncoming = 0;
+    _notifyRoomId = '';
+    _profileSyncedRoomId = '';
+    _profileSyncedSig = '';
+    _navTab = 0;
+    await _poll();
+    await _refreshSavedRooms();
+  }
+
   Future<void> _disconnect() async {
     if (_busy) return;
     final confirmed = await showDialog<bool>(
@@ -1299,6 +1330,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _showProfileEditor() async {
     final nickCtrl = TextEditingController(text: _profileNickname);
+    final bioCtrl = TextEditingController(text: _profileBio);
     var avatar = _profileAvatar;
     final saved = await showDialog<bool>(
       context: context,
@@ -1361,10 +1393,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                       counterText: '',
                     ),
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: bioCtrl,
+                    maxLength: 200,
+                    maxLines: 3,
+                    minLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'Описание профиля',
+                      hintText: 'Немного о себе — видно собеседникам',
+                    ),
+                  ),
+                  const SizedBox(height: 4),
                   const Text(
-                    'Ник и аватар сохраняются на устройстве и подставляются '
-                    'автоматически при создании и входе в комнаты.',
+                    'Ник, аватар и описание сохраняются на устройстве и '
+                    'подставляются автоматически в личных и групповых чатах.',
                     style: TextStyle(
                       color: VolnaColors.textFaint,
                       fontSize: 11.5,
@@ -1389,23 +1432,32 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
     );
     final nickname = nickCtrl.text.trim();
+    final bio = bioCtrl.text.trim();
     nickCtrl.dispose();
+    bioCtrl.dispose();
     if (saved != true || !mounted) return;
     if (nickname.isEmpty) {
       _showMessage('Введите ник');
       return;
     }
-    await _saveProfile(nickname, avatar);
+    await _saveProfile(nickname, avatar, bio: bio);
   }
 
-  Future<void> _saveProfile(String nickname, String avatar) async {
-    final profile = UserProfile(nickname: nickname, avatar: avatar);
+  Future<void> _saveProfile(String nickname, String avatar, {String? bio}) async {
+    final nextBio = (bio ?? _profileBio).trim();
+    final profile = UserProfile(
+      nickname: nickname,
+      avatar: avatar,
+      bio: nextBio,
+    );
     await ProfileStore.saveProfile(profile);
     if (!mounted) return;
     setState(() {
       _profileNickname = nickname;
       _profileAvatar = avatar;
+      _profileBio = nextBio;
       _profileNicknameCtrl.text = nickname;
+      _profileBioCtrl.text = nextBio;
       _profileSyncedSig = '';
     });
     await _syncProfileIfNeeded(_snapshot);
@@ -1414,7 +1466,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Future<void> _rememberNickname(String nickname) async {
     final trimmed = nickname.trim();
     if (trimmed.isEmpty || trimmed == _profileNickname) return;
-    final profile = UserProfile(nickname: trimmed, avatar: _profileAvatar);
+    final profile = UserProfile(
+      nickname: trimmed,
+      avatar: _profileAvatar,
+      bio: _profileBio,
+    );
     await ProfileStore.saveProfile(profile);
     if (!mounted) return;
     setState(() {
@@ -1450,6 +1506,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _enterPersonalRoom(_SavedRoom room, String password) async {
     if (_busy) return;
+    await _disconnectForSwitch();
+    if (!mounted) return;
     final token = await _ensureAccessToken();
     if (token == null || !mounted) return;
     final nick = _profileNickname.trim().isNotEmpty
@@ -1492,6 +1550,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_busy) return;
     final nick = await _ensureProfileNickname();
     if (nick == null || nick.isEmpty || !mounted) return;
+    await _disconnectForSwitch();
+    if (!mounted) return;
     final token = await _ensureAccessToken();
     if (token == null || !mounted) return;
     final password = _randomPassword();
@@ -1543,6 +1603,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (personal && password != null && password.isNotEmpty) {
       final nick = await _ensureProfileNickname();
       if (nick == null || nick.isEmpty || !mounted) return;
+      await _disconnectForSwitch();
+      if (!mounted) return;
       final token = await _ensureAccessToken();
       if (token == null || !mounted) return;
       setState(() => _busy = true);
@@ -1712,13 +1774,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _profileNickname.trim().isEmpty) {
       return;
     }
-    final sig = '$_profileNickname|$_profileAvatar';
+    final sig = '$_profileNickname|$_profileAvatar|$_profileBio';
     if (_profileSyncedRoomId == snap.roomId && _profileSyncedSig == sig) return;
     _profileSyncedRoomId = snap.roomId!;
     _profileSyncedSig = sig;
     await _silentAction(
       'profile',
-      jsonEncode({'nickname': _profileNickname, 'avatar': _profileAvatar}),
+      jsonEncode({
+        'nickname': _profileNickname,
+        'avatar': _profileAvatar,
+        'bio': _profileBio,
+      }),
       false,
     );
   }
@@ -2292,100 +2358,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _brandHeader(),
-            if (activeSnap != null) ...[
-              const SizedBox(height: 10),
-              _activeCallBanner(activeSnap),
-            ],
             const SizedBox(height: 10),
             Expanded(child: _savedPanel()),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _activeCallBanner(_Snapshot snap) {
-    final personal = _isPersonalRoom(snap.roomId);
-    final other = personal ? _otherMember(snap) : null;
-    final title = personal ? _personalTitle(snap, other) : 'Комната';
-    final online = snap.members.where((member) => member.online).length;
-    final detail = personal
-        ? (snap.phase == 'connected'
-            ? (snap.typing.isNotEmpty
-                ? 'печатает…'
-                : (other?.online ?? false ? 'в сети' : 'подключение…'))
-            : 'подключение…')
-        : 'Участников в сети: $online из ${snap.members.length}';
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-      decoration: BoxDecoration(
-        color: VolnaColors.aqua.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: VolnaColors.aqua.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        children: [
-          if (personal)
-            _AvatarView(
-              avatar: other?.avatar ??
-                  (snap.roomId == null
-                      ? ''
-                      : ProfileStore.personal[snap.roomId]?.avatar ?? ''),
-              initial: title.isEmpty ? '?' : title.substring(0, 1).toUpperCase(),
-              color: VolnaColors.aqua,
-              size: 34,
-            )
-          else
-            const Icon(
-              Icons.phone_in_talk_rounded,
-              color: VolnaColors.aqua,
-              size: 22,
-            ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Вы в звонке · $title',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w800,
-                    color: VolnaColors.text,
-                  ),
-                ),
-                const SizedBox(height: 1),
-                Text(
-                  detail,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: VolnaColors.textMuted,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 6),
-          FilledButton(
-            onPressed: () {
-              setState(() => _minimized = false);
-              _maybeMarkRead(snap);
-            },
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              textStyle: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            child: const Text('Вернуться'),
-          ),
-        ],
       ),
     );
   }
@@ -2489,7 +2465,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     TextField(
                       controller: _profileNicknameCtrl,
                       maxLength: 32,
-                      textInputAction: TextInputAction.done,
+                      textInputAction: TextInputAction.next,
                       onChanged: (_) => setState(() {}),
                       decoration: const InputDecoration(
                         labelText: 'Ник',
@@ -2497,10 +2473,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         counterText: '',
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: _profileBioCtrl,
+                      maxLength: 200,
+                      minLines: 2,
+                      maxLines: 4,
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Описание профиля',
+                        hintText: 'Немного о себе — видно собеседникам',
+                      ),
+                    ),
                     const SizedBox(height: 6),
                     const Text(
-                      'Ник вводится только здесь. В комнатах и личных чатах он '
-                      'подставляется сам — отдельного поля входа с ником больше нет.',
+                      'Ник, аватар и описание вводятся только здесь. В комнатах '
+                      'и личных чатах они подставляются автоматически.',
                       style: TextStyle(
                         fontSize: 11.5,
                         color: VolnaColors.textFaint,
@@ -2517,7 +2505,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                             _showMessage('Введите ник в профиле');
                             return;
                           }
-                          await _saveProfile(nick, _profileAvatar);
+                          await _saveProfile(
+                            nick,
+                            _profileAvatar,
+                            bio: _profileBioCtrl.text.trim(),
+                          );
                           if (mounted) _showMessage('Профиль сохранён');
                         },
                         icon: const Icon(Icons.save_rounded, size: 18),
@@ -3294,7 +3286,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         personal != null
                             ? '${isActive ? 'на связи · ' : ''}личный чат · '
                                 '${_formatDateTime(room.updatedAtMs)}'
-                            : '${isOwner ? 'владелец' : 'участник'} · '
+                            : '${isActive ? 'на связи · ' : ''}'
+                                '${isOwner ? 'владелец' : 'участник'} · '
                                 '${room.messages} сообщ. · '
                                 '${_formatDateTime(room.updatedAtMs)}',
                         maxLines: 1,
@@ -3714,6 +3707,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 color: online ? VolnaColors.aqua : VolnaColors.textMuted,
               ),
             ),
+            if ((other?.bio ?? '').trim().isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: VolnaColors.surfaceHigh.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: VolnaColors.strokeSoft),
+                ),
+                child: Text(
+                  other!.bio!.trim(),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: VolnaColors.text,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             Text(
               'Личный чат · один постоянный звонок',
@@ -6334,6 +6348,7 @@ class _Member {
     this.isAdmin = false,
     this.online = true,
     this.avatar,
+    this.bio,
   });
 
   final String id;
@@ -6342,6 +6357,7 @@ class _Member {
   final bool isAdmin;
   final bool online;
   final String? avatar;
+  final String? bio;
 
   factory _Member.fromJson(Map<String, dynamic> json) {
     return _Member(
@@ -6351,6 +6367,7 @@ class _Member {
       isAdmin: json['is_admin'] as bool? ?? false,
       online: json['online'] as bool? ?? true,
       avatar: json['avatar'] as String?,
+      bio: json['bio'] as String?,
     );
   }
 }
