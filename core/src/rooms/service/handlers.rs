@@ -461,6 +461,7 @@ impl Director {
         });
         persist_session_store(session);
         broadcast_chat_frame(session, &frame, None)?;
+        send_fast_frame(session, &frame);
         Ok(())
     }
 
@@ -727,6 +728,7 @@ impl Director {
         let outcome = ingest_decoded_frame(session, &frame_b64, decoded, true);
         if outcome.accepted() {
             let _ = broadcast_chat_frame(session, &frame_b64, None);
+            send_fast_frame(session, &frame_b64);
             persist_session_store(session);
         }
         Ok(())
@@ -953,6 +955,7 @@ impl Director {
         let outcome = ingest_decoded_frame(session, &frame_b64, decoded, true);
         if outcome.accepted() {
             let _ = broadcast_chat_frame(session, &frame_b64, None);
+            send_fast_frame(session, &frame_b64);
             persist_session_store(session);
         }
         Ok(())
@@ -1585,6 +1588,7 @@ impl Director {
             Leave(String),
             PeerJoin(SignalPayload),
             PeerReady(SignalPayload),
+            FastFrame(SignalPayload),
             GuestApproved(SignalPayload),
             GuestRejected { instance_id: String, reason: String },
         }
@@ -1621,6 +1625,9 @@ impl Director {
                 }
                 (_, Phase::Connected, Some(payload @ SignalPayload::PeerReady { .. })) => {
                     Parsed::PeerReady(payload)
+                }
+                (_, Phase::Connected, Some(payload @ SignalPayload::FastFrame { .. })) => {
+                    Parsed::FastFrame(payload)
                 }
                 (Role::Guest, Phase::WaitingApproval, Some(payload @ SignalPayload::JoinApproved { .. })) => {
                     Parsed::GuestApproved(payload)
@@ -1706,6 +1713,16 @@ impl Director {
                     );
                 }
             }
+            Parsed::FastFrame(payload) => {
+                if let SignalPayload::FastFrame {
+                    v,
+                    from_id,
+                    frame,
+                } = payload
+                {
+                    self.on_fast_frame(v, from_id, frame);
+                }
+            }
             Parsed::GuestApproved(payload) => {
                 if let SignalPayload::JoinApproved {
                     v,
@@ -1737,6 +1754,69 @@ impl Director {
                 instance_id,
                 reason,
             } => self.guest_join_rejected(&instance_id, &reason),
+        }
+    }
+
+    fn on_fast_frame(&mut self, v: u8, from_id: String, frame: String) {
+        if v != PROTOCOL_VERSION || from_id.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.phase != Phase::Connected || from_id == session.member_id {
+            return;
+        }
+        if !session.members.iter().any(|entry| entry.id == from_id) {
+            return;
+        }
+        let Ok(decoded) =
+            decode_chat_frame(&session.room_link.room_id, &session.room_key, &frame)
+        else {
+            return;
+        };
+        if decoded.sender_id != from_id {
+            return;
+        }
+        if frame_already_applied(session, &decoded, &frame) {
+            return;
+        }
+        if !decoded.deleted_ids.is_empty() {
+            let sender = decoded.sender_id.as_str();
+            let privileged = sender == session.owner_id
+                || session.admins.iter().any(|id| id == sender);
+            let own_only = decoded
+                .deleted_ids
+                .iter()
+                .all(|id| message_sender(session, id).as_deref() == Some(sender));
+            if !privileged && !own_only {
+                return;
+            }
+        }
+        let receipt_id = if let Some(chunk) = decoded.attachment.as_ref() {
+            chunk.id.clone()
+        } else {
+            format!("{}:{}", decoded.sender_id, decoded.sequence)
+        };
+        let outcome = ingest_decoded_frame(session, &frame, decoded, false);
+        if outcome.accepted() {
+            if matches!(
+                outcome,
+                IngestOutcome::Text | IngestOutcome::AttachmentCompleted
+            ) && let Some(state) = session.peer_links.get(&from_id)
+            {
+                let _ = send_link_message(
+                    &state.link,
+                    &LinkMessage::Receipt {
+                        v: PROTOCOL_VERSION,
+                        ids: vec![receipt_id],
+                        read: false,
+                    },
+                );
+            }
+            if outcome.should_persist() {
+                persist_session_store(session);
+            }
         }
     }
 
@@ -2689,6 +2769,9 @@ fn peer_on_chat(session: &mut ActiveSession, link_id: &str, frame: String) {
     if let Some(state) = session.peer_links.get_mut(link_id) {
         state.last_seq = sequence;
     }
+    if frame_already_applied(session, &decoded, &frame) {
+        return;
+    }
     let receipt_id = if let Some(chunk) = decoded.attachment.as_ref() {
         chunk.id.clone()
     } else {
@@ -2765,6 +2848,27 @@ fn send_read_receipts(session: &mut ActiveSession) {
             );
         }
     }
+}
+
+/// True when this exact frame was already applied locally (for example it
+/// arrived through the signaling fast path before the reliable link caught
+/// up, or vice versa).
+fn frame_already_applied(session: &ActiveSession, decoded: &DecodedChat, frame_b64: &str) -> bool {
+    if session
+        .store
+        .as_ref()
+        .is_some_and(|store| store.data.history.iter().any(|known| known == frame_b64))
+    {
+        return true;
+    }
+    if decoded.attachment.is_none()
+        && decoded.attachment_cancel.is_none()
+        && decoded.deleted_ids.is_empty()
+    {
+        let id = format!("{}:{}", decoded.sender_id, decoded.sequence);
+        return session.messages.iter().any(|message| message.id == id);
+    }
+    false
 }
 
 fn reply_from_message(session: &ActiveSession, message_id: &str) -> Option<ChatReply> {
@@ -3239,6 +3343,27 @@ fn wipe_local_history(session: &mut ActiveSession) {
         store.data.history.clear();
     }
     wipe_media_dir(&session.room_link.room_id);
+}
+
+/// Send a small chat/control frame over VK signaling as a fast path, so text
+/// messages and cancellation/deletion frames do not wait behind attachment
+/// chunks queued on the TURN link. The same frame is also sent over the link
+/// for reliable ordering; duplicates are skipped by stored-frame equality.
+fn send_fast_frame(session: &ActiveSession, frame_b64: &str) {
+    let Some(signal) = session.signal.as_ref() else {
+        return;
+    };
+    let payload = SignalPayload::FastFrame {
+        v: PROTOCOL_VERSION,
+        from_id: session.member_id.clone(),
+        frame: frame_b64.to_owned(),
+    };
+    let _ = send_signal_payload(
+        signal,
+        &session.password_key,
+        &session.room_link.room_id,
+        &payload,
+    );
 }
 
 /// Send one sealed chat frame directly to every connected peer (mesh, no hub).
@@ -4394,6 +4519,50 @@ mod tests {
             }
             other => panic!("expected roster, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fast_frame_delivers_text_immediately_and_link_duplicate_is_skipped() {
+        let (mut director, _messages) = owner_director();
+        let (mut rx_a, room_id);
+        {
+            let session = director.session.as_mut().unwrap();
+            room_id = session.room_link.room_id.clone();
+            rx_a = add_connected_peer(session, "guest-a", "inst-a", "Аня", "");
+        }
+        let (frame, _) =
+            seal_chat_frame(&room_id, "guest-a", 1, "быстро", &ROOM_KEY, None).unwrap();
+        director.on_fast_frame(PROTOCOL_VERSION, "guest-a".to_owned(), frame.clone());
+        {
+            let session = director.session.as_ref().unwrap();
+            assert_eq!(session.messages.len(), 1);
+            assert_eq!(session.messages[0].text, "быстро");
+        }
+        expect_receipt(&mut rx_a, "guest-a:1", false);
+        // The reliable link later delivers the same frame; it must not duplicate.
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, "guest-a", &link_chat_bytes(&frame));
+            assert_eq!(session.messages.len(), 1);
+        }
+        // Text sent by us goes to the link and to the signaling fast path.
+        let (signal, mut signal_rx) = SignalHandle::test_pair();
+        director.session.as_mut().unwrap().signal = Some(signal);
+        director.send_text("ответ").unwrap();
+        let fast_blob = signal_rx.blocking_recv().expect("fast frame sent");
+        let payload: SignalPayload = serde_json::from_slice(
+            &open_signal(&PASSWORD_KEY, &room_id, &fast_blob).unwrap(),
+        )
+        .unwrap();
+        match payload {
+            SignalPayload::FastFrame { from_id, frame, .. } => {
+                assert_eq!(from_id, OWNER_ID);
+                let decoded = decode_chat_frame(&room_id, &ROOM_KEY, &frame).unwrap();
+                assert_eq!(decoded.text, "ответ");
+            }
+            other => panic!("expected fast frame, got {other:?}"),
+        }
+        let _ = rx_a.try_recv();
     }
 
     #[test]

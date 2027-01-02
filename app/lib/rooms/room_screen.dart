@@ -104,6 +104,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           if (mounted && _snapshot != null) _maybeMarkRead(_snapshot!);
         }),
       );
+    } else if (state == AppLifecycleState.paused &&
+        ProfileStore.backgroundEnabled) {
+      // Попросить у iOS короткое окно фоновой работы, а на Android
+      // убедиться, что foreground-service запущен.
+      unawaited(BackgroundService.startBackground());
     }
   }
 
@@ -1734,17 +1739,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (!_seenIncomingIds.add(message.id)) continue;
       final who = message.nickname.isEmpty ? 'Участник' : message.nickname;
       final preview = _messagePreview(message);
-      if (!_appResumed) {
+      if (_navTab != 0 || _minimized || !_appResumed) {
         if (ProfileStore.backgroundEnabled) {
           unawaited(
             BackgroundService.showNotification(
               title: 'Волна · $who',
               body: preview,
-            ),
+            ).then((shown) {
+              if (!shown && mounted && _appResumed) {
+                _showMessage('Новое сообщение от $who: $preview');
+              }
+            }),
           );
+        } else if (_appResumed) {
+          _showMessage('Новое сообщение от $who: $preview');
         }
-      } else if (_navTab != 0 || _minimized) {
-        _showMessage('Новое сообщение от $who: $preview');
       }
     }
   }

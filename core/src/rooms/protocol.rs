@@ -69,6 +69,15 @@ pub enum SignalPayload {
         to_id: String,
         relay_addr: String,
     },
+    /// Fast path over VK signaling for text messages and deletion/cancel
+    /// control frames so they are not blocked behind attachment chunks on a
+    /// busy TURN link. The frame itself is still an end-to-end `MGS1` sealed
+    /// with the room key.
+    FastFrame {
+        v: u8,
+        from_id: String,
+        frame: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

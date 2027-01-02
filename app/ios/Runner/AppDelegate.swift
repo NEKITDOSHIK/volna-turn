@@ -27,7 +27,8 @@ import WebKit
 /// iOS не разрешает держать сетевой сокет в фоне бесконечно без push-сервера,
 /// поэтому запрашиваем разрешение на уведомления, даём приложению короткое
 /// окно дожития после сворачивания и показываем локальные уведомления.
-final class VolnaBackground: NSObject, FlutterPlugin {
+final class VolnaBackground: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate {
+  private static var shared: VolnaBackground?
   private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
   static func register(with registrar: FlutterPluginRegistrar) {
@@ -36,7 +37,19 @@ final class VolnaBackground: NSObject, FlutterPlugin {
       binaryMessenger: registrar.messenger()
     )
     let instance = VolnaBackground()
+    Self.shared = instance
+    UNUserNotificationCenter.current().delegate = instance
     registrar.addMethodCallDelegate(instance, channel: channel)
+  }
+
+  /// Показывать баннеры и звук, даже когда приложение открыто (например,
+  /// пользователь на вкладке профиля или чат свёрнут).
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    completionHandler([.banner, .sound, .badge])
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -86,8 +99,16 @@ final class VolnaBackground: NSObject, FlutterPlugin {
         content: content,
         trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
       )
-      UNUserNotificationCenter.current().add(request) { error in
-        DispatchQueue.main.async { result(error == nil) }
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let allowed = settings.authorizationStatus == .authorized ||
+          settings.authorizationStatus == .provisional
+        guard allowed else {
+          DispatchQueue.main.async { result(false) }
+          return
+        }
+        UNUserNotificationCenter.current().add(request) { error in
+          DispatchQueue.main.async { result(error == nil) }
+        }
       }
     default:
       result(FlutterMethodNotImplemented)
