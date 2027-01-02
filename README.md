@@ -109,13 +109,13 @@ flutter build ipa --release
 - `volna-ios-unsigned.ipa` — неподписанный IPA для iPhone/iPad (iOS 15+).
 
 Артефакты обоих запусков доступны на вкладке **Actions** после завершения
-сборки. Для создания релиза достаточно запушить тег вида `v1.0.0` — workflow
-соберёт Windows и iOS и создаст (или обновит) GitHub Release `Волна v1.0.0`
+сборки. Для создания релиза достаточно запушить тег вида `v0.2` — workflow
+соберёт Windows и iOS и создаст (или обновит) GitHub Release `Волна v0.2`
 с обоими файлами в разделе **Releases**:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v0.2
+git push origin v0.2
 ```
 
 Для создания релиза у workflow должно быть право записи: в репозитории
