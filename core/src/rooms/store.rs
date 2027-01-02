@@ -70,6 +70,13 @@ pub struct StoredFile {
     /// Member id -> short profile description.
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
+    /// Pinned message ids (newest first, max 10).
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
+    /// Personal (two-person) chat: returning members resume directly without
+    /// owner approval.
+    #[serde(default)]
+    pub personal: bool,
 }
 
 impl StoredFile {
@@ -406,6 +413,8 @@ mod tests {
             nickname_owners: BTreeMap::new(),
             avatars: BTreeMap::new(),
             bios: BTreeMap::new(),
+            pinned_ids: Vec::new(),
+            personal: false,
         }
     }
 

@@ -6,6 +6,11 @@ import 'package:flutter/material.dart';
 /// Системный шрифт: на Windows это Segoe UI, на iOS — SF Pro.
 final String volnaFontFamily = Platform.isIOS ? '.SF Pro Text' : 'Segoe UI';
 
+/// «Жидкое стекло» включается на iOS, только если оно доступно и включено
+/// в системе (iOS 26+ и не включено «Уменьшение прозрачности»).
+/// Значение определяется при запуске через нативный мост.
+bool volnaLiquidGlass = false;
+
 /// Палитра «Волны»: глубокая синева, бирюзовый акцент и мягкий фиолетовый.
 class VolnaColors {
   VolnaColors._();
@@ -65,7 +70,9 @@ ThemeData buildVolnaTheme() {
     ),
   );
 
-  final rounded = RoundedRectangleBorder(borderRadius: BorderRadius.circular(14));
+  final rounded = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(volnaLiquidGlass ? 22 : 14),
+  );
 
   return base.copyWith(
     textTheme: base.textTheme.apply(
@@ -122,11 +129,17 @@ ThemeData buildVolnaTheme() {
       style: IconButton.styleFrom(foregroundColor: VolnaColors.textMuted),
     ),
     dialogTheme: DialogThemeData(
-      backgroundColor: VolnaColors.surface,
+      backgroundColor: volnaLiquidGlass
+          ? VolnaColors.surface.withValues(alpha: 0.82)
+          : VolnaColors.surface,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: const BorderSide(color: VolnaColors.stroke),
+        borderRadius: BorderRadius.circular(volnaLiquidGlass ? 30 : 22),
+        side: BorderSide(
+          color: volnaLiquidGlass
+              ? Colors.white.withValues(alpha: 0.22)
+              : VolnaColors.stroke,
+        ),
       ),
       titleTextStyle: TextStyle(
         fontFamily: volnaFontFamily,
@@ -143,21 +156,29 @@ ThemeData buildVolnaTheme() {
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      backgroundColor: VolnaColors.surfaceSoft,
+      backgroundColor: volnaLiquidGlass
+          ? VolnaColors.surfaceHigh.withValues(alpha: 0.86)
+          : VolnaColors.surfaceSoft,
       contentTextStyle: TextStyle(
         fontFamily: volnaFontFamily,
         color: VolnaColors.text,
         fontSize: 13.5,
       ),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: const BorderSide(color: VolnaColors.stroke),
+        borderRadius: BorderRadius.circular(volnaLiquidGlass ? 22 : 14),
+        side: BorderSide(
+          color: volnaLiquidGlass
+              ? Colors.white.withValues(alpha: 0.2)
+              : VolnaColors.stroke,
+        ),
       ),
       width: 460,
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: VolnaColors.surfaceHigh,
+      fillColor: volnaLiquidGlass
+          ? VolnaColors.surfaceHigh.withValues(alpha: 0.5)
+          : VolnaColors.surfaceHigh,
       labelStyle: const TextStyle(color: VolnaColors.textMuted, fontSize: 13.5),
       floatingLabelStyle: const TextStyle(
         color: VolnaColors.aqua,

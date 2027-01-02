@@ -23,7 +23,7 @@ use super::attachments::{
 use super::crypto::{decode_b64, encode_b64, seal_signal, KeyPair};
 use super::events::{Command, Event, Message};
 use super::protocol::{
-    ATTACHMENT_BINARY_MAGIC, AttachmentChunk, AttachmentMeta, ChatPayload, ChatReply,
+    ATTACHMENT_BINARY_MAGIC, AttachmentChunk, AttachmentMeta, ChatEdit, ChatPayload, ChatReply,
     LinkMessage, RosterEntry, SignalPayload, decode_attachment_binary, normalize_nickname,
     validate_password, validate_text, PROTOCOL_VERSION,
 };
@@ -49,6 +49,18 @@ const MAX_UI_MESSAGES: usize = 500;
 /// How often a waiting guest repeats its `JoinRequest` over VK signaling.
 pub(super) const RESEND_INTERVAL: Duration = Duration::from_secs(3);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Внутренний префикс пароля, которым UI помечает личные чаты. В ядро
+/// попадает только через существующий вызов create/join, поэтому не требует
+/// изменения FFI; из самого пароля префикс вырезается до проверки и вывода
+/// ключа.
+pub(super) const PERSONAL_PASSWORD_PREFIX: &str = "\u{1}volna:personal:";
+
+pub(super) fn split_password_marker(password: &str) -> (&str, bool) {
+    match password.strip_prefix(PERSONAL_PASSWORD_PREFIX) {
+        Some(rest) => (rest, true),
+        None => (password, false),
+    }
+}
 
 #[derive(Clone, Serialize, Default)]
 pub struct UiSnapshot {
@@ -72,6 +84,19 @@ pub struct UiSnapshot {
     pub ownerless: bool,
     /// Nicknames of peers currently typing.
     pub typing: Vec<String>,
+    /// Pinned message ids (newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_ids: Vec<String>,
+    /// Queued incoming WebRTC call signals for the UI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_signals: Vec<UiCallSignal>,
+    /// TURN credentials for WebRTC ICE (personal calls).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_servers: Vec<String>,
     pub pending: Vec<UiPending>,
     pub messages: Vec<UiMessage>,
     pub status: Option<String>,
@@ -114,6 +139,15 @@ pub struct UiMessage {
     /// Outgoing delivery state: sending | sent | delivered | read | cancelled | failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// True when the author edited the message text after sending.
+    pub edited: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct UiCallSignal {
+    pub id: u64,
+    pub from_id: String,
+    pub data: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -254,6 +288,21 @@ pub(super) struct ActiveSession {
     pub(super) avatars: BTreeMap<String, String>,
     /// Member id -> short profile description.
     pub(super) bios: BTreeMap<String, String>,
+    /// Incoming WebRTC call signals waiting for the UI.
+    pub(super) call_signals: Vec<UiCallSignal>,
+    pub(super) next_call_signal_id: u64,
+    /// Pinned message ids (newest first).
+    pub(super) pinned_ids: Vec<String>,
+    /// Personal (two-person) chat: re-entry resumes directly without approval.
+    pub(super) personal: bool,
+    /// True for a personal-chat session resumed directly from the local store
+    /// (it requests history from connected peers once a mesh link is ready).
+    pub(super) resumed: bool,
+    /// Throttled attachment resume state: attachment id -> (last request, attempts).
+    pub(super) resume_requested: HashMap<String, (Instant, u32)>,
+    /// Last progress observation for incomplete attachments:
+    /// attachment id -> (chunks received, time of last change).
+    pub(super) resume_progress: HashMap<String, (u32, Instant)>,
     /// Mesh reconnect backoff: peer id -> (next attempt, current delay secs).
     pub(super) peer_retry: HashMap<String, (Instant, u64)>,
     pub(super) members: Vec<RosterEntry>,
@@ -320,6 +369,13 @@ impl ActiveSession {
             read_sent: HashSet::new(),
             avatars: BTreeMap::new(),
             bios: BTreeMap::new(),
+            call_signals: Vec::new(),
+            next_call_signal_id: 1,
+            pinned_ids: Vec::new(),
+            personal: false,
+            resumed: false,
+            resume_requested: HashMap::new(),
+            resume_progress: HashMap::new(),
             peer_retry: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
@@ -377,6 +433,13 @@ impl ActiveSession {
             read_sent: HashSet::new(),
             avatars: BTreeMap::new(),
             bios: BTreeMap::new(),
+            call_signals: Vec::new(),
+            next_call_signal_id: 1,
+            pinned_ids: Vec::new(),
+            personal: false,
+            resumed: false,
+            resume_requested: HashMap::new(),
+            resume_progress: HashMap::new(),
             peer_retry: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
@@ -741,6 +804,17 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
         Vec::new()
     };
     let ownerless = !session.has_owner();
+    let (turn_username, turn_password, turn_servers) = match session.turn.as_ref() {
+        Some(turn) => (
+            Some(turn.username.to_string()),
+            Some(turn.password.to_string()),
+            turn.server_addresses
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+        ),
+        None => (None, None, Vec::new()),
+    };
     UiSnapshot {
         revision,
         phase: session.phase.as_str().to_owned(),
@@ -759,6 +833,11 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
         can_approve,
         ownerless,
         typing,
+        pinned_ids: session.pinned_ids.clone(),
+        call_signals: session.call_signals.clone(),
+        turn_username,
+        turn_password,
+        turn_servers,
         pending,
         messages: session.messages.clone(),
         status: session.status.clone(),
@@ -787,6 +866,8 @@ pub(super) fn fail_session(session: &mut ActiveSession, reason: String) {
     session.peer_connecting.clear();
     session.peer_accepting.clear();
     session.typing.clear();
+    session.call_signals.clear();
+    session.pinned_ids.clear();
     session.reply_draft = None;
     for (_, state) in session.peer_links.drain() {
         state.link.shutdown();
@@ -903,6 +984,7 @@ pub(super) fn seal_chat_frame(
         attachment_cancel: None,
         deleted_ids: Vec::new(),
         reply,
+        edit: None,
     };
     let json = serde_json::to_vec(&payload)?;
     let frame = crate::rooms::frames::seal(room_id, sender_id, sequence, &json, room_key)?;
@@ -955,6 +1037,7 @@ pub(super) struct DecodedChat {
     pub attachment_cancel: Option<String>,
     pub deleted_ids: Vec<String>,
     pub reply: Option<ChatReply>,
+    pub edit: Option<ChatEdit>,
 }
 
 /// Open and validate a base64 `MGS1` frame.
@@ -979,6 +1062,7 @@ pub(super) fn decode_chat_frame(
             attachment_cancel: None,
             deleted_ids: Vec::new(),
             reply: None,
+            edit: None,
         });
     }
     match serde_json::from_slice::<ChatPayload>(&plain) {
@@ -991,6 +1075,7 @@ pub(super) fn decode_chat_frame(
             attachment_cancel: payload.attachment_cancel,
             deleted_ids: payload.deleted_ids,
             reply: payload.reply,
+            edit: payload.edit,
         }),
         Err(_) => Ok(DecodedChat {
             sender_id: sender,
@@ -1001,6 +1086,7 @@ pub(super) fn decode_chat_frame(
             attachment_cancel: None,
             deleted_ids: Vec::new(),
             reply: None,
+            edit: None,
         }),
     }
 }
@@ -1033,6 +1119,7 @@ pub(super) fn attachment_ui(room_id: &str, state: &AttachmentState) -> UiAttachm
 pub(super) enum IngestOutcome {
     Rejected,
     Text,
+    Edit,
     AttachmentProgress,
     AttachmentCompleted,
     AttachmentCancelled,
@@ -1051,9 +1138,41 @@ impl IngestOutcome {
     pub(super) fn should_persist(self) -> bool {
         matches!(
             self,
-            Self::Text | Self::AttachmentCompleted | Self::AttachmentCancelled | Self::Deletion
+            Self::Text
+                | Self::Edit
+                | Self::AttachmentCompleted
+                | Self::AttachmentCancelled
+                | Self::Deletion
         )
     }
+}
+
+/// Apply an edit control frame to a text message owned by `sender_id`.
+/// Returns true when the message text actually changed.
+pub(super) fn apply_edit(
+    messages: &mut [UiMessage],
+    deleted_ids: &HashSet<String>,
+    sender_id: &str,
+    edit: &ChatEdit,
+) -> bool {
+    if edit.id.is_empty() || deleted_ids.contains(&edit.id) {
+        return false;
+    }
+    if validate_text(&edit.text).is_err() {
+        return false;
+    }
+    let Some(message) = messages.iter_mut().find(|message| message.id == edit.id) else {
+        return false;
+    };
+    if message.sender_id != sender_id || message.attachment.is_some() {
+        return false;
+    }
+    if message.text == edit.text {
+        return false;
+    }
+    message.text = edit.text.clone();
+    message.edited = true;
+    true
 }
 
 /// Remove one message (and its attachment file/state) as deleted for everyone.
@@ -1109,6 +1228,9 @@ pub(super) fn ingest_decoded_frame(
                 id,
             );
         }
+        session
+            .pinned_ids
+            .retain(|id| !decoded.deleted_ids.contains(id));
         return IngestOutcome::Deletion;
     }
     if let Some(cancel_id) = decoded.attachment_cancel.clone() {
@@ -1134,6 +1256,26 @@ pub(super) fn ingest_decoded_frame(
             &cancel_id,
         );
         return IngestOutcome::AttachmentCancelled;
+    }
+    if let Some(edit) = decoded.edit.clone() {
+        if !apply_edit(
+            &mut session.messages,
+            &session.deleted_ids,
+            &decoded.sender_id,
+            &edit,
+        ) {
+            return IngestOutcome::Rejected;
+        }
+        let already_stored = session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.data.history.iter().any(|known| known == frame_b64));
+        if !already_stored
+            && let Some(store) = session.store.as_mut()
+        {
+            store.push_frame(frame_b64);
+        }
+        return IngestOutcome::Edit;
     }
     if let Some(chunk) = decoded.attachment {
         if session.deleted_ids.contains(&chunk.id) {
@@ -1185,6 +1327,7 @@ pub(super) fn ingest_decoded_frame(
                         attachment: Some(ui),
                         reply: None,
                         status: mine.then(|| "sent".to_owned()),
+                        edited: false,
                     });
                 }
                 if complete_now {
@@ -1224,6 +1367,7 @@ pub(super) fn ingest_decoded_frame(
             attachment: None,
             reply,
             status: mine.then(|| "sent".to_owned()),
+            edited: false,
         });
         IngestOutcome::Text
     }
@@ -1267,6 +1411,10 @@ pub(super) fn rebuild_messages_from_history(
             );
             continue;
         }
+        if let Some(edit) = &decoded.edit {
+            apply_edit(&mut messages, &deleted_ids, &decoded.sender_id, edit);
+            continue;
+        }
         if let Some(chunk) = &decoded.attachment {
             if deleted_ids.contains(&chunk.id) {
                 continue;
@@ -1303,6 +1451,7 @@ pub(super) fn rebuild_messages_from_history(
                     attachment: Some(ui),
                     reply: None,
                     status: None,
+                    edited: false,
                 });
             }
         } else {
@@ -1322,12 +1471,39 @@ pub(super) fn rebuild_messages_from_history(
                 attachment: None,
                 reply,
                 status: None,
+                edited: false,
             });
         }
     }
     if messages.len() > MAX_UI_MESSAGES {
         let excess = messages.len() - MAX_UI_MESSAGES;
         messages.drain(..excess);
+    }
+    // A sender stores the complete decrypted file before the upload starts.
+    // After a restart the history may contain only part of the chunks, but the
+    // local file is still complete and can be used for previews and for
+    // serving resume requests from other participants.
+    for message in &mut messages {
+        if !message.mine {
+            continue;
+        }
+        let Some(attachment) = message.attachment.as_ref() else {
+            continue;
+        };
+        let Some(state) = attachments.get_mut(&attachment.id) else {
+            continue;
+        };
+        if state.cancelled || state.local_ready || state.complete {
+            continue;
+        }
+        let Ok(path) = attachments::media_path(room_id, &state.meta) else {
+            continue;
+        };
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == state.meta.size) {
+            state.local_ready = true;
+            let ui = attachment_ui(room_id, state);
+            message.attachment = Some(ui);
+        }
     }
     for message in &mut messages {
         if message.mine {

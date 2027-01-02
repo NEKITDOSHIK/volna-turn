@@ -226,4 +226,42 @@ class ProfileStore {
     lastPersonalRoomId = roomId;
     await _saveFile();
   }
+
+  /// Нормализованное имя собеседника для сравнения личных чатов.
+  static String normalizeFriendTitle(String value) =>
+      value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+
+  /// Служебные названия пустого личного чата, пока собеседник не появился.
+  static bool isGenericPersonalTitle(String title) {
+    const generic = {'', 'личный чат', 'друг', 'чат', 'участник'};
+    return generic.contains(normalizeFriendTitle(title));
+  }
+
+  /// Ищет уже существующий личный чат с тем же собеседником (по нику или
+  /// совпадающему аватару). Возвращает roomId найденного чата.
+  static String? personalRoomIdForFriend({
+    String? title,
+    String? avatar,
+    String? exceptRoomId,
+  }) {
+    final wantedTitle = normalizeFriendTitle(title ?? '');
+    final wantedAvatar = (avatar ?? '').trim();
+    final titleUsable = !isGenericPersonalTitle(wantedTitle);
+    for (final entry in personal.entries) {
+      if (entry.key == exceptRoomId) continue;
+      final otherTitle = normalizeFriendTitle(entry.value.title);
+      final otherAvatar = entry.value.avatar.trim();
+      if (titleUsable &&
+          !isGenericPersonalTitle(otherTitle) &&
+          otherTitle == wantedTitle) {
+        return entry.key;
+      }
+      if (wantedAvatar.isNotEmpty &&
+          otherAvatar.isNotEmpty &&
+          otherAvatar == wantedAvatar) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
 }

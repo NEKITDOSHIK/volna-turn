@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -164,6 +165,95 @@ class _VolnaMarkPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
+/// «Жидкое стекло» для iOS: размытие фона, полупрозрачный градиент,
+/// светлая грань и блик сверху.
+class VolnaGlass extends StatelessWidget {
+  const VolnaGlass({
+    super.key,
+    required this.child,
+    this.padding = const EdgeInsets.all(16),
+    this.radius = 24,
+    this.tint,
+    this.blur = 26,
+    this.opacity = 1.0,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final double radius;
+  final Color? tint;
+  final double blur;
+  final double opacity;
+
+  @override
+  Widget build(BuildContext context) {
+    final r = BorderRadius.circular(radius);
+    return Opacity(
+      opacity: opacity,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: r,
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.20),
+              blurRadius: 30,
+              spreadRadius: -4,
+              offset: const Offset(0, 12),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: r,
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: r,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Colors.white.withValues(alpha: 0.20),
+                    (tint ?? VolnaColors.aqua).withValues(alpha: 0.09),
+                    Colors.white.withValues(alpha: 0.06),
+                  ],
+                  stops: const [0.0, 0.48, 1.0],
+                ),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.26),
+                  width: 1,
+                ),
+              ),
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.white.withValues(alpha: 0.16),
+                              Colors.transparent,
+                            ],
+                            stops: const [0.0, 0.38],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Padding(padding: padding, child: child),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Стеклянная карточка с мягкой рамкой и лёгким градиентом.
 class VolnaCard extends StatelessWidget {
   const VolnaCard({
@@ -181,6 +271,14 @@ class VolnaCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (volnaLiquidGlass) {
+      return VolnaGlass(
+        padding: padding,
+        radius: radius + 8,
+        tint: tint,
+        child: child,
+      );
+    }
     return Container(
       padding: padding,
       decoration: BoxDecoration(

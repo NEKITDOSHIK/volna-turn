@@ -189,6 +189,10 @@ pub struct GuestPrepared {
     /// it periodically until approval.
     pub request_blob: String,
     pub store: LocalStore,
+    /// Returning personal-chat member: go straight to Connected without
+    /// sending a join request.
+    pub resume: bool,
+    pub personal: bool,
 }
 
 pub struct GuestConnected {

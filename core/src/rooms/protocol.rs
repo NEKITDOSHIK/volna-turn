@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const MAX_NICKNAME_CHARS: usize = 32;
 pub const MAX_TEXT_BYTES: usize = 16_000;
 
@@ -85,6 +85,14 @@ pub enum SignalPayload {
         from_id: String,
         reason: String,
     },
+    /// WebRTC voice-call signaling (SDP/ICE) for a personal call, sealed with
+    /// the room password key and relayed through VK signaling.
+    CallSignal {
+        v: u8,
+        from_id: String,
+        to_id: String,
+        data: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,6 +128,9 @@ pub enum LinkMessage {
         /// Member id -> short profile description.
         #[serde(default)]
         bios: BTreeMap<String, String>,
+        /// Pinned message ids (newest first, max 10).
+        #[serde(default)]
+        pinned_ids: Vec<String>,
     },
     History {
         v: u8,
@@ -144,6 +155,8 @@ pub enum LinkMessage {
         avatars: BTreeMap<String, String>,
         #[serde(default)]
         bios: BTreeMap<String, String>,
+        #[serde(default)]
+        pinned_ids: Vec<String>,
     },
     Chat {
         v: u8,
@@ -181,6 +194,18 @@ pub enum LinkMessage {
         ids: Vec<String>,
         read: bool,
     },
+    /// A peer asks for missing chunks of an attachment to resume a transfer
+    /// interrupted by a link drop or reconnect.
+    AttachmentRequest {
+        v: u8,
+        id: String,
+        chunks: Vec<u32>,
+    },
+    /// A resumed personal-chat member asks a connected peer to resend the
+    /// encrypted room history over the link.
+    HistoryRequest {
+        v: u8,
+    },
     /// A peer leaves the room (the room itself keeps working).
     Bye {
         v: u8,
@@ -207,6 +232,15 @@ pub enum AdminAction {
     },
 }
 
+/// Edit of an already sent own text message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatEdit {
+    /// Id of the message being edited (empty never happens).
+    pub id: String,
+    /// New text of the message.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatPayload {
     pub text: String,
@@ -223,6 +257,9 @@ pub struct ChatPayload {
     /// Quoted message when this text is a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ChatReply>,
+    /// Edit of an own text message (control frame, text is empty then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<ChatEdit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -401,6 +438,11 @@ pub fn normalize_nickname(input: &str) -> Result<String> {
 }
 
 pub fn validate_password(password: &str) -> Result<()> {
+    // Пароль комнаты необязателен: пустой пароль допустим, а если он задан,
+    // он должен быть не короче 4 символов.
+    if password.is_empty() {
+        return Ok(());
+    }
     if password.chars().count() < 4 {
         bail!("пароль комнаты должен быть не короче 4 символов");
     }
@@ -461,6 +503,28 @@ mod tests {
     }
 
     #[test]
+    fn chat_payload_edit_round_trips() {
+        let payload = ChatPayload {
+            text: String::new(),
+            sent_at_ms: 10,
+            attachment: None,
+            attachment_cancel: None,
+            deleted_ids: Vec::new(),
+            reply: None,
+            edit: Some(ChatEdit {
+                id: "member:1".into(),
+                text: "новый текст".into(),
+            }),
+        };
+        let json = serde_json::to_vec(&payload).unwrap();
+        let parsed: ChatPayload = serde_json::from_slice(&json).unwrap();
+        let edit = parsed.edit.expect("edit present");
+        assert_eq!(edit.id, "member:1");
+        assert_eq!(edit.text, "новый текст");
+        assert!(parsed.text.is_empty());
+    }
+
+    #[test]
     fn attachment_binary_round_trips_without_base64() {
         let chunk = AttachmentChunk {
             id: "att-123".into(),
@@ -494,6 +558,7 @@ mod tests {
         assert!(normalize_nickname(&"a".repeat(33)).is_err());
         assert!(normalize_nickname("a\nb").is_err());
         assert!(validate_password("123").is_err());
+        assert!(validate_password("").is_ok());
         assert!(validate_password("1234").is_ok());
         assert!(validate_text("   ").is_err());
         assert!(validate_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());

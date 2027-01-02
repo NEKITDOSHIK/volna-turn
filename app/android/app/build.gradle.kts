@@ -35,3 +35,10 @@ android {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Сжатие видео перед отправкой (Media3 Transformer, 720p H.264/AAC).
+    implementation("androidx.media3:media3-transformer:1.11.2")
+    implementation("androidx.media3:media3-effect:1.11.2")
+    implementation("androidx.media3:media3-common:1.11.2")
+}

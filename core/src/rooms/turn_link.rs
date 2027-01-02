@@ -277,6 +277,11 @@ pub fn spawn_link(task: LinkTask) -> LinkHandle {
             }
         }
 
+        // The I/O task is gone: queued bytes will never be sent. Reset the
+        // backlog counters so upload pacing waiting on a stale handle (for
+        // example a peer link replaced after a reconnect) is never blocked.
+        pending.store(0, Ordering::Relaxed);
+        core_pending.store(0, Ordering::Relaxed);
         allocation.deallocate().await;
         if let Some(reason) = event_reason {
             let _ = tx.send(Message::Event(Event::LinkClosed {

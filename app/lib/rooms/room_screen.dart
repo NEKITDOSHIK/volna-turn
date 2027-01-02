@@ -9,6 +9,7 @@ import 'package:file_picker/file_picker.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -16,12 +17,20 @@ import 'package:record/record.dart';
 
 import '../background/background_service.dart';
 import '../bridge/rust_bridge.dart';
+import '../calls/group_call.dart';
+import '../calls/voice_call.dart';
 import '../media/image_tools.dart';
+import '../media/media_tools.dart';
 import '../profile/profile_store.dart';
 import '../src/rust/api/chat.dart';
 import '../ui/volna_theme.dart';
 import '../ui/volna_widgets.dart';
 import '../vk/vk_auth.dart';
+
+/// Внутренний префикс пароля для ядра: помечает личный чат, чтобы повторный
+/// вход не требовал подтверждения и работал даже без собеседника онлайн.
+/// В ProfileStore и приглашениях пароль хранится без префикса.
+const String _personalPasswordMarker = '\u0001volna:personal:';
 
 /// «Волна»: комнаты поверх VK-звонка.
 ///
@@ -40,6 +49,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final FocusNode _inputFocus = FocusNode();
   final TextEditingController _profileNicknameCtrl = TextEditingController();
   final TextEditingController _profileBioCtrl = TextEditingController();
+  final TextEditingController _chatSearchCtrl = TextEditingController();
 
   Timer? _pollTimer;
   bool _rustReady = false;
@@ -89,12 +99,134 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   String _profileSyncedRoomId = '';
   String _profileSyncedSig = '';
   bool _appResumed = true;
+  late final VoiceCallController _callController;
+  late final GroupCallController _groupCall;
+  String _callSignalRoomId = '';
+  int _lastCallSignalId = 0;
+  final Map<String, int> _unread = <String, int>{};
+  String? _highlightMessageId;
+  Timer? _highlightTimer;
+  _PendingForward? _pendingForward;
+  String? _mergingPersonalRoomId;
 
   @override
   void initState() {
     super.initState();
+    _callController = VoiceCallController(
+      onSendSignal: _sendCallSignal,
+      onStateChanged: () {
+        if (mounted) setState(() {});
+      },
+      onEnded: (message) {
+        if (mounted && message != null && message.isNotEmpty) {
+          _showMessage(message);
+        }
+      },
+    );
+    _groupCall = GroupCallController(
+      selfId: '',
+      selfName: '',
+      onSendSignal: _sendCallSignal,
+      onStateChanged: () {
+        if (mounted) setState(() {});
+      },
+      onEnded: (message) {
+        if (mounted && message != null && message.isNotEmpty) {
+          _showMessage(message);
+        }
+      },
+    );
     WidgetsBinding.instance.addObserver(this);
     unawaited(_boot());
+  }
+
+  Future<void> _sendCallSignal(String toId, String data) async {
+    try {
+      await chatRoomAction(
+        action: 'call_signal',
+        target: jsonEncode({'to': toId, 'data': data}),
+        flag: false,
+      );
+    } catch (_) {}
+  }
+
+  void _processCallSignals(_Snapshot snap) {
+    if (snap.roomId != _callSignalRoomId) {
+      _callSignalRoomId = snap.roomId ?? '';
+      _lastCallSignalId = 0;
+      if (_callController.inCall) {
+        unawaited(_callController.forceEnd());
+      }
+      if (_groupCall.inCall) {
+        unawaited(_groupCall.forceEnd());
+      }
+    }
+    _callController.configureIce(
+      username: snap.turnUsername,
+      password: snap.turnPassword,
+      servers: snap.turnServers,
+    );
+    _groupCall.configureIce(
+      username: snap.turnUsername,
+      password: snap.turnPassword,
+      servers: snap.turnServers,
+    );
+    _groupCall.updateSelf(snap.memberId ?? '', snap.nickname ?? '');
+    if (snap.phase != 'connected') {
+      if (_callController.inCall) {
+        unawaited(_callController.forceEnd('Соединение потеряно'));
+      }
+      if (_groupCall.inCall) {
+        unawaited(_groupCall.forceEnd('Соединение потеряно'));
+      }
+      return;
+    }
+    final personal = _isPersonalRoom(snap.roomId);
+    for (final signal in snap.callSignals) {
+      if (signal.id <= _lastCallSignalId) continue;
+      _lastCallSignalId = signal.id;
+      try {
+        final decoded = jsonDecode(signal.data);
+        if (decoded is! Map<String, dynamic>) continue;
+        final isGroup =
+            decoded['group'] == true || decoded['callId'] != null;
+        if (isGroup) {
+          unawaited(_groupCall.handleSignal(signal.fromId, decoded));
+        } else if (personal) {
+          unawaited(_callController.handleSignal(signal.fromId, decoded));
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _startGroupCall() async {
+    final snap = _snapshot;
+    if (snap == null || snap.phase != 'connected') return;
+    if (_callController.inCall || _groupCall.inCall) return;
+    _groupCall.configureIce(
+      username: snap.turnUsername,
+      password: snap.turnPassword,
+      servers: snap.turnServers,
+    );
+    _groupCall.updateSelf(snap.memberId ?? '', snap.nickname ?? '');
+    await _groupCall.startCall();
+  }
+
+  Future<void> _startVoiceCall(_Member other, {bool video = false}) async {
+    final snap = _snapshot;
+    if (snap == null || snap.phase != 'connected' || _callController.inCall) {
+      return;
+    }
+    if (!other.online) {
+      _showMessage('Собеседник не в сети');
+      return;
+    }
+    _callController.configureIce(
+      username: snap.turnUsername,
+      password: snap.turnPassword,
+      servers: snap.turnServers,
+    );
+    await _callController.startCall(other.id, other.nickname, video: video);
   }
 
   @override
@@ -117,6 +249,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_callController.forceEnd());
+    unawaited(_groupCall.forceEnd());
     _pollTimer?.cancel();
     _recordTimer?.cancel();
     _typingTimer?.cancel();
@@ -126,6 +260,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _messageInput.dispose();
     _profileNicknameCtrl.dispose();
     _profileBioCtrl.dispose();
+    _chatSearchCtrl.dispose();
+    _highlightTimer?.cancel();
     super.dispose();
   }
 
@@ -207,7 +343,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 '• На iPhone фон ограничен системой: приложение остаётся на '
                 'связи, пока запущено или некоторое время после сворачивания; '
                 'уведомления тоже потребуют разрешения.\n'
-                '• Отключить фоновую работу и уведомления можно в профиле.',
+                '• Отключить фоновую работу и уведомления можно в настройках.',
                 style: TextStyle(
                   fontSize: 12.5,
                   height: 1.45,
@@ -248,6 +384,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (!granted && requestPermission) {
       granted = await BackgroundService.requestNotificationPermission();
     }
+    // На Windows и Android/iOS без системного запрета уведомления показываются
+    // локально; на Windows отдельного разрешения нет.
+    if (Platform.isWindows) granted = true;
     if (!granted) {
       if (requestPermission && mounted) {
         _showMessage(
@@ -314,6 +453,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       unawaited(_finalizePendingPersonal(snap));
       unawaited(_syncPersonalMeta(snap));
       unawaited(_syncProfileIfNeeded(snap));
+      unawaited(_processPendingForward(snap));
+      _processCallSignals(snap);
       _notifyIncoming(snap);
       _maybeAutoApprove(snap);
       _maybeScroll(snap);
@@ -355,6 +496,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return;
     }
     if (_navTab != 0 || _minimized || !_appResumed) return;
+    final roomId = snap.roomId;
+    if (roomId != null && (_unread[roomId] ?? 0) != 0) {
+      _unread[roomId] = 0;
+      if (mounted) setState(() {});
+    }
     final incoming = snap.messages.where((message) => !message.mine).length;
     if (incoming == 0) {
       _lastReadIncoming = 0;
@@ -378,6 +524,770 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     if (bytes >= 1024) return '${(bytes / 1024).round()} КБ';
     return '$bytes Б';
+  }
+
+  Future<void> _showMessageMenu(
+    _ChatMessage message,
+    _Snapshot snap,
+    bool canModerate,
+  ) async {
+    if (!mounted) return;
+    final canReply = message.id.isNotEmpty;
+    final canCopy = message.text.trim().isNotEmpty;
+    final canEdit = message.mine &&
+        message.id.isNotEmpty &&
+        message.attachment == null &&
+        message.text.trim().isNotEmpty;
+    final canDelete = message.mine || canModerate;
+    final canPin = message.id.isNotEmpty &&
+        (snap.members.length <= 2 || canModerate);
+    final isPinned = snap.pinnedIds.contains(message.id);
+    final canForward =
+        (message.text.trim().isNotEmpty || message.attachment != null) &&
+        _savedRooms.any((room) => room.roomId != snap.roomId);
+    final sender = message.mine
+        ? 'Вы'
+        : (message.nickname.isEmpty ? 'Участник' : message.nickname);
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: VolnaColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 38,
+              height: 4,
+              decoration: BoxDecoration(
+                color: VolnaColors.strokeSoft,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          sender,
+                          style: const TextStyle(
+                            color: VolnaColors.aqua,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _messagePreview(message),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: VolnaColors.textMuted,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1, color: VolnaColors.strokeSoft),
+            if (canReply)
+              ListTile(
+                leading: const Icon(Icons.reply_rounded, color: VolnaColors.aqua),
+                title: const Text('Ответить'),
+                onTap: () => Navigator.pop(ctx, 'reply'),
+              ),
+            if (canCopy)
+              ListTile(
+                leading: const Icon(
+                  Icons.copy_rounded,
+                  color: VolnaColors.textMuted,
+                ),
+                title: const Text('Копировать текст'),
+                onTap: () => Navigator.pop(ctx, 'copy'),
+              ),
+            if (canEdit)
+              ListTile(
+                leading: const Icon(
+                  Icons.edit_rounded,
+                  color: VolnaColors.aqua,
+                ),
+                title: const Text('Изменить'),
+                onTap: () => Navigator.pop(ctx, 'edit'),
+              ),
+            if (canForward)
+              ListTile(
+                leading: const Icon(
+                  Icons.forward_rounded,
+                  color: VolnaColors.aqua,
+                ),
+                title: const Text('Переслать'),
+                onTap: () => Navigator.pop(ctx, 'forward'),
+              ),
+            if (canPin)
+              ListTile(
+                leading: Icon(
+                  isPinned
+                      ? Icons.push_pin_outlined
+                      : Icons.push_pin_rounded,
+                  color: VolnaColors.amber,
+                ),
+                title: Text(isPinned ? 'Открепить' : 'Закрепить'),
+                onTap: () => Navigator.pop(ctx, 'pin'),
+              ),
+            if (canDelete)
+              ListTile(
+                leading: const Icon(
+                  Icons.delete_outline_rounded,
+                  color: VolnaColors.coral,
+                ),
+                title: const Text(
+                  'Удалить',
+                  style: TextStyle(color: VolnaColors.coral),
+                ),
+                onTap: () => Navigator.pop(ctx, 'delete'),
+              ),
+            const SizedBox(height: 6),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'reply') {
+      _startReply(message);
+    } else if (choice == 'copy') {
+      if (canCopy) {
+        await Clipboard.setData(ClipboardData(text: message.text));
+        if (mounted) _showMessage('Текст скопирован');
+      }
+    } else if (choice == 'edit') {
+      await _editMessage(message);
+    } else if (choice == 'forward') {
+      await _forwardMessage(snap, message);
+    } else if (choice == 'pin') {
+      await _roomAction('pin_message', message.id, false);
+      await _poll();
+    } else if (choice == 'delete') {
+      await _confirmDeleteMessage(message);
+    }
+  }
+
+  Future<void> _forwardMessage(_Snapshot snap, _ChatMessage message) async {
+    final targets = _savedRooms
+        .where((room) => room.roomId != snap.roomId)
+        .toList();
+    if (targets.isEmpty) {
+      _showMessage('Нет других сохранённых чатов для пересылки');
+      return;
+    }
+    final targetId = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: VolnaColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(18, 16, 18, 8),
+              child: Text(
+                'Переслать в чат',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: VolnaColors.text,
+                ),
+              ),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final room in targets)
+                    ListTile(
+                      leading: _AvatarView(
+                        avatar:
+                            ProfileStore.personal[room.roomId]?.avatar ?? '',
+                        initial: _savedRoomTitle(room)
+                            .substring(0, 1)
+                            .toUpperCase(),
+                        color: ProfileStore.personal.containsKey(room.roomId)
+                            ? VolnaColors.aqua
+                            : VolnaColors.violet,
+                        size: 36,
+                      ),
+                      title: Text(_savedRoomTitle(room)),
+                      subtitle: Text(
+                        ProfileStore.personal.containsKey(room.roomId)
+                            ? 'Личный чат'
+                            : 'Группа',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      onTap: () => Navigator.pop(ctx, room.roomId),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (targetId == null || !mounted) return;
+    _SavedRoom? target;
+    for (final room in targets) {
+      if (room.roomId == targetId) {
+        target = room;
+        break;
+      }
+    }
+    if (target == null) return;
+    final title = _savedRoomTitle(target);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Переслать сообщение?'),
+        content: Text(
+          'Сообщение будет отправлено в «$title». Текущее подключение '
+          'закроется, а откроется целевой чат.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Переслать'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    Uint8List? bytes;
+    final att = message.attachment;
+    if (att != null &&
+        !att.cancelled &&
+        att.complete &&
+        att.path != null &&
+        att.path!.isNotEmpty) {
+      try {
+        final file = File(att.path!);
+        if (await file.exists()) bytes = await file.readAsBytes();
+      } catch (_) {}
+    }
+    final fromNick = message.mine
+        ? (_profileNickname.trim().isNotEmpty
+            ? _profileNickname.trim()
+            : (_snapshot?.nickname ?? ''))
+        : message.nickname;
+    _pendingForward = _PendingForward(
+      roomId: target.roomId,
+      fromNick: fromNick,
+      text: message.text,
+      bytes: bytes,
+      kind: att?.kind,
+      name: att?.name,
+      mime: att?.mime,
+      durationMs: att?.durationMs ?? 0,
+    );
+    _navTab = 0;
+    _minimized = false;
+    if (ProfileStore.personal.containsKey(target.roomId)) {
+      final password = await ProfileStore.personalPassword(target.roomId);
+      if (password == null || password.isEmpty) {
+        _pendingForward = null;
+        _showMessage('Не удалось открыть сохранённый пароль чата');
+        return;
+      }
+      await _enterPersonalRoom(target, password);
+    } else {
+      await _disconnectForSwitch();
+      if (!mounted) return;
+      await _openSavedRoom(target);
+      if (_snapshot?.phase == 'idle' || _snapshot?.roomId != target.roomId) {
+        _pendingForward = null;
+      }
+    }
+  }
+
+  String _savedRoomTitle(_SavedRoom room) {
+    final meta = ProfileStore.personal[room.roomId];
+    if (meta != null && meta.title.trim().isNotEmpty) return meta.title.trim();
+    return room.nickname.trim().isEmpty ? 'Чат' : room.nickname.trim();
+  }
+
+  void _jumpToMessage(_Snapshot snap, String id) {
+    final index = snap.messages.indexWhere((message) => message.id == id);
+    if (index < 0) {
+      _showMessage('Сообщение не найдено');
+      return;
+    }
+    _highlightTimer?.cancel();
+    setState(() => _highlightMessageId = id);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final fromBottom = snap.messages.length - 1 - index;
+      final max = _scroll.position.maxScrollExtent;
+      final target = (fromBottom * 86.0).clamp(0.0, max);
+      _scroll.animateTo(
+        target,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      );
+    });
+    _highlightTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _highlightMessageId = null);
+    });
+  }
+
+  Future<void> _showChatSearch(_Snapshot snap) async {
+    final controller = TextEditingController();
+    final selectedId = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final query = controller.text.trim().toLowerCase();
+          final results = snap.messages.reversed.where((message) {
+            if (query.isEmpty) return true;
+            final haystack = [
+              message.text,
+              message.nickname,
+              message.attachment?.name ?? '',
+              _messagePreview(message),
+            ].join(' ').toLowerCase();
+            return haystack.contains(query);
+          }).toList();
+          return AlertDialog(
+            title: const Text('Поиск по чату'),
+            content: SizedBox(
+              width: 420,
+              height: 420,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    onChanged: (_) => setDialogState(() {}),
+                    decoration: const InputDecoration(
+                      hintText: 'Текст сообщения, файл, ник…',
+                      prefixIcon: Icon(Icons.search_rounded, size: 19),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: results.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'Ничего не найдено',
+                              style: TextStyle(color: VolnaColors.textMuted),
+                            ),
+                          )
+                        : ListView.builder(
+                            itemCount: results.length,
+                            itemBuilder: (_, index) {
+                              final message = results[index];
+                              final who = message.mine
+                                  ? 'Вы'
+                                  : (message.nickname.isEmpty
+                                      ? 'Участник'
+                                      : message.nickname);
+                              return ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                  _messagePreview(message),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                                subtitle: Text(
+                                  '$who · ${_formatTime(message.sentAtMs)}',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                onTap: () => Navigator.pop(ctx, message.id),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Закрыть'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    controller.dispose();
+    if (selectedId != null && mounted) {
+      final current = _snapshot;
+      if (current != null) _jumpToMessage(current, selectedId);
+    }
+  }
+
+  Future<void> _editMessage(_ChatMessage message) async {
+    final controller = TextEditingController(text: message.text);
+    final next = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Изменить сообщение'),
+        content: SizedBox(
+          width: 420,
+          child: TextField(
+            controller: controller,
+            autofocus: true,
+            minLines: 1,
+            maxLines: 6,
+            maxLength: 4000,
+            decoration: const InputDecoration(
+              hintText: 'Новый текст сообщения',
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (next == null || !mounted) return;
+    final text = next.trim();
+    if (text.isEmpty) {
+      _showMessage('Сообщение не может быть пустым');
+      return;
+    }
+    if (text == message.text.trim()) return;
+    try {
+      await chatRoomAction(
+        action: 'edit_message',
+        target: jsonEncode({'id': message.id, 'text': text}),
+        flag: false,
+      );
+      await _poll();
+    } catch (error) {
+      _showMessage(_cleanError(error));
+    }
+  }
+
+  Future<void> _showChatGallery(_Snapshot snap) async {
+    final media = snap.messages
+        .where((message) {
+          final attachment = message.attachment;
+          return attachment != null &&
+              !attachment.cancelled &&
+              (attachment.kind == 'image' || attachment.kind == 'video');
+        })
+        .toList()
+        .reversed
+        .toList();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: VolnaColors.surface,
+        insetPadding: const EdgeInsets.all(14),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640, maxHeight: 680),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 6, 6),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.photo_library_rounded,
+                      color: VolnaColors.aqua,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        media.isEmpty
+                            ? 'Галерея чата'
+                            : 'Галерея чата · ${media.length}',
+                        style: const TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w800,
+                          color: VolnaColors.text,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Закрыть',
+                      onPressed: () => Navigator.pop(ctx),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: VolnaColors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: media.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            'В чате пока нет фото и видео',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: VolnaColors.textMuted),
+                          ),
+                        ),
+                      )
+                    : GridView.builder(
+                        padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          mainAxisSpacing: 6,
+                          crossAxisSpacing: 6,
+                        ),
+                        itemCount: media.length,
+                        itemBuilder: (_, index) {
+                          final attachment = media[index].attachment!;
+                          return GestureDetector(
+                            onTap: () => _showGalleryMedia(ctx, attachment),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                color: VolnaColors.surfaceHigh,
+                                child: _galleryTile(attachment),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _galleryTile(_ChatAttachment attachment) {
+    final path = attachment.path;
+    if (path == null || path.isEmpty) {
+      return Center(
+        child: SizedBox(
+          width: 22,
+          height: 22,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            value: attachment.chunks > 1 && attachment.progress > 0
+                ? attachment.progress
+                : null,
+          ),
+        ),
+      );
+    }
+    if (attachment.kind == 'video') {
+      return SizedBox.expand(
+        child: _VideoThumb(path: path, fit: BoxFit.cover, showPlay: true),
+      );
+    }
+    return SizedBox.expand(
+      child: _LocalImage(path: path, fit: BoxFit.cover),
+    );
+  }
+
+  Future<void> _showGalleryMedia(
+    BuildContext dialogContext,
+    _ChatAttachment attachment,
+  ) async {
+    final path = attachment.path;
+    if (path == null || path.isEmpty) return;
+    await showDialog<void>(
+      context: dialogContext,
+      barrierColor: Colors.black.withValues(alpha: 0.86),
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(12),
+        child: Stack(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 54),
+              child: Center(
+                child: attachment.kind == 'video'
+                    ? _VideoThumb(
+                        path: path,
+                        fit: BoxFit.contain,
+                        showPlay: true,
+                        large: true,
+                      )
+                    : InteractiveViewer(
+                        child: _LocalImage(path: path, fit: BoxFit.contain),
+                      ),
+              ),
+            ),
+            Positioned(
+              right: 4,
+              top: 4,
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Сохранить',
+                    onPressed: () => _saveAttachmentToDevice(ctx, attachment),
+                    icon: const Icon(
+                      Icons.download_rounded,
+                      color: Colors.white,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Закрыть',
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 10,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _saveAttachmentToDevice(ctx, attachment),
+                    icon: const Icon(Icons.download_rounded, size: 17),
+                    label: Text(
+                      attachment.kind == 'video'
+                          ? 'Сохранить видео'
+                          : 'Сохранить фото',
+                    ),
+                  ),
+                  if (attachment.kind == 'video') ...[
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: () => _openAttachment(ctx, path),
+                      icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                      label: const Text('Открыть'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white54),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveAttachmentToDevice(
+    BuildContext context,
+    _ChatAttachment attachment,
+  ) =>
+      _saveAttachment(context, attachment);
+
+  Widget _pinnedBar(_Snapshot snap) {
+    final pinned = snap.pinnedIds
+        .where((id) => snap.messages.any((message) => message.id == id))
+        .toList();
+    if (pinned.isEmpty) return const SizedBox.shrink();
+    final first = snap.messages.firstWhere((message) => message.id == pinned.first);
+    final who = first.mine
+        ? 'Вы'
+        : (first.nickname.isEmpty ? 'Участник' : first.nickname);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 7, 4, 7),
+      decoration: BoxDecoration(
+        color: volnaLiquidGlass
+            ? Colors.white.withValues(alpha: 0.10)
+            : VolnaColors.surfaceHigh.withValues(alpha: 0.75),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: volnaLiquidGlass
+              ? Colors.white.withValues(alpha: 0.2)
+              : VolnaColors.strokeSoft,
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.push_pin_rounded,
+            size: 17,
+            color: VolnaColors.amber,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: InkWell(
+              onTap: () => _jumpToMessage(snap, first.id),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    pinned.length > 1
+                        ? 'Закреплённые · ${pinned.length}'
+                        : 'Закреплённое сообщение',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: VolnaColors.amber,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    '$who: ${_messagePreview(first)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: VolnaColors.text,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Открепить',
+            visualDensity: VisualDensity.compact,
+            onPressed: () async {
+              await _roomAction('pin_message', first.id, false);
+              await _poll();
+            },
+            icon: const Icon(
+              Icons.close_rounded,
+              size: 17,
+              color: VolnaColors.textMuted,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   void _startReply(_ChatMessage message) {
@@ -427,9 +1337,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       return;
     }
     _scrollKey = key;
+    final isOwn = last?.mine ?? false;
+    final nearBottom =
+        !_scroll.hasClients || _scroll.position.pixels < 160;
+    if (!isOwn && !nearBottom) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
-      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      // Список перевёрнут (reverse: true): 0 — это самый низ чата.
+      _scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
     });
   }
 
@@ -568,7 +1487,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 color: VolnaColors.violet,
               ),
               title: const Text('Создать группу'),
-              subtitle: const Text('Групповая комната с паролем и ссылкой-приглашением'),
+              subtitle: const Text('Групповая комната со ссылкой-приглашением'),
               onTap: () => Navigator.pop(ctx, 'group'),
             ),
             ListTile(
@@ -622,8 +1541,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   obscureText: true,
                   onSubmitted: (_) => submit(),
                   decoration: const InputDecoration(
-                    labelText: 'Пароль комнаты',
-                    helperText: 'Не короче 4 символов. Участники вводят его для входа.',
+                    labelText: 'Пароль комнаты (необязательно)',
+                    helperText: 'Если оставить пустым, вход будет только по ссылке-приглашению.',
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -654,8 +1573,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     linkCtrl.dispose();
     if (result == null || !mounted) return;
     final password = result.password;
-    if (password.length < 4) {
-      _showMessage('Пароль должен быть не короче 4 символов');
+    if (password.isNotEmpty && password.length < 4) {
+      _showMessage('Пароль должен быть не короче 4 символов или пустым');
       return;
     }
     await _disconnectForSwitch();
@@ -704,7 +1623,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               obscureText: true,
               onSubmitted: (_) => Navigator.pop(ctx, passCtrl.text),
               decoration: const InputDecoration(
-                labelText: 'Введите пароль из приглашения',
+                labelText: 'Пароль из приглашения (если задан)',
               ),
             ),
           ),
@@ -712,6 +1631,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('Отмена'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, ''),
+              child: const Text('Без пароля'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(ctx, passCtrl.text),
@@ -724,8 +1647,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (entered == null || !mounted) return;
       value = entered;
     }
-    if (value.length < 4) {
-      _showMessage('Пароль должен быть не короче 4 символов');
+    if (value.isNotEmpty && value.length < 4) {
+      _showMessage('Пароль должен быть не короче 4 символов или пустым');
       return;
     }
     final nick = await _ensureProfileNickname();
@@ -785,7 +1708,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 color: VolnaColors.violet,
               ),
               title: const Text('Видео'),
-              subtitle: const Text('Видеофайл с устройства'),
+              subtitle: Text(
+                Platform.isAndroid || Platform.isIOS
+                    ? 'Видеофайл с устройства · сжимается перед отправкой'
+                    : 'Видеофайл с устройства',
+              ),
               onTap: () => Navigator.pop(ctx, 'video'),
             ),
             ListTile(
@@ -821,6 +1748,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Future<void> _pickAndSend(String kind) async {
     if (_sendingAttachment || !mounted) return;
+    var showBusy = false;
     try {
       final type = switch (kind) {
         'image' => FileType.image,
@@ -840,40 +1768,82 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         _showMessage('Файл пустой');
         return;
       }
-      if (length > 20 * 1024 * 1024) {
+      if (mounted) {
+        setState(() => _sendingAttachment = true);
+        showBusy = true;
+      }
+      const maxBytes = 20 * 1024 * 1024;
+      var bytes = Uint8List(0);
+      var sendName = picked.name;
+      var sendMime = mimeFromFileName(picked.name, kind);
+      var sendKind = kind;
+      if (kind == 'video' && (Platform.isAndroid || Platform.isIOS)) {
+        // Крупные видео сжимаем до 720p перед отправкой (до проверки лимита
+        // 20 МБ — исходник может быть больше). Если сжатие не удалось или
+        // результат больше оригинала, отправляем оригинал.
+        if (length > 2 * 1024 * 1024) {
+          final compressed = await MediaTools.compressVideo(path);
+          if (compressed != null && compressed.size < length) {
+            final dot = picked.name.lastIndexOf('.');
+            final base = dot > 0 ? picked.name.substring(0, dot) : picked.name;
+            sendName = '$base.mp4';
+            sendMime = 'video/mp4';
+            sendKind = 'video';
+            if (compressed.size < length * 0.9 && mounted) {
+              _showMessage(
+                'Видео сжато: ${_formatSize(length)} → ${_formatSize(compressed.size)}',
+              );
+            }
+            try {
+              final outFile = File(compressed.path);
+              bytes = await outFile.readAsBytes();
+              await outFile.delete();
+            } catch (_) {
+              bytes = Uint8List(0);
+            }
+          }
+        }
+      }
+      if (bytes.isEmpty) {
+        if (length > maxBytes) {
+          _showMessage('Файл слишком большой: максимум 20 МБ');
+          return;
+        }
+        bytes = await file.readAsBytes();
+        if (kind == 'image' &&
+            bytes.length > 80 * 1024 &&
+            !picked.name.toLowerCase().endsWith('.gif')) {
+          final originalLength = bytes.length;
+          final source = bytes;
+          try {
+            final compressed =
+                await Isolate.run(() => compressPhotoBytes(source));
+            if (compressed != null &&
+                compressed.isNotEmpty &&
+                compressed.length < originalLength) {
+              bytes = compressed;
+              final dot = picked.name.lastIndexOf('.');
+              final base = dot > 0 ? picked.name.substring(0, dot) : picked.name;
+              sendName = '$base.jpg';
+              sendMime = 'image/jpeg';
+              if (originalLength - compressed.length > originalLength * 0.15 &&
+                  mounted) {
+                _showMessage(
+                  'Фото сжато: ${_formatSize(originalLength)} → ${_formatSize(compressed.length)}',
+                );
+              }
+            }
+          } catch (_) {
+            // Не удалось декодировать картинку — отправим оригинал.
+          }
+        }
+      }
+      if (bytes.length > maxBytes) {
         _showMessage('Файл слишком большой: максимум 20 МБ');
         return;
       }
-      var bytes = await file.readAsBytes();
-      var sendName = picked.name;
-      var sendMime = mimeFromFileName(picked.name, kind);
-      if (kind == 'image' &&
-          bytes.length > 80 * 1024 &&
-          !picked.name.toLowerCase().endsWith('.gif')) {
-        final originalLength = bytes.length;
-        final source = bytes;
-        try {
-          final compressed = await Isolate.run(() => compressPhotoBytes(source));
-          if (compressed != null &&
-              compressed.isNotEmpty &&
-              compressed.length < originalLength) {
-            bytes = compressed;
-            final dot = picked.name.lastIndexOf('.');
-            final base = dot > 0 ? picked.name.substring(0, dot) : picked.name;
-            sendName = '$base.jpg';
-            sendMime = 'image/jpeg';
-            if (originalLength - compressed.length > originalLength * 0.15) {
-              _showMessage(
-                'Фото сжато: ${_formatSize(originalLength)} → ${_formatSize(compressed.length)}',
-              );
-            }
-          }
-        } catch (_) {
-          // Не удалось декодировать картинку — отправим оригинал.
-        }
-      }
       await _sendAttachmentBytes(
-        kind: kind,
+        kind: sendKind,
         name: sendName,
         mime: sendMime,
         bytes: bytes,
@@ -881,6 +1851,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       );
     } catch (error) {
       _showMessage('Не удалось выбрать файл: $error');
+    } finally {
+      if (showBusy && mounted) {
+        setState(() => _sendingAttachment = false);
+      }
     }
   }
 
@@ -1521,7 +2495,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     await _enterPersonalRoom(room, password);
   }
 
-  Future<void> _enterPersonalRoom(_SavedRoom room, String password) async {
+  Future<void> _enterPersonalRoom(
+    _SavedRoom room,
+    String password, {
+    bool showInvite = false,
+  }) async {
     if (_busy) return;
     await _disconnectForSwitch();
     if (!mounted) return;
@@ -1532,25 +2510,27 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         : (room.nickname.trim().isNotEmpty ? room.nickname.trim() : 'Участник');
     setState(() => _busy = true);
     try {
+      final corePassword = '$_personalPasswordMarker$password';
       if (room.role == 'owner') {
         await chatCreateRoom(
           accessToken: token,
           link: room.link,
           nickname: nick,
-          password: password,
+          password: corePassword,
         );
       } else {
         await chatJoinRoom(
           accessToken: token,
           link: room.link,
           nickname: nick,
-          password: password,
+          password: corePassword,
         );
       }
       _roomPassword = password;
-      _pendingPersonalMode = '';
-      _pendingPersonalPassword = '';
-      _pendingPersonalInvite = false;
+      _pendingPersonalMode = showInvite ? 'create' : '';
+      _pendingPersonalPassword = showInvite ? password : '';
+      _pendingPersonalTitle = showInvite ? 'Личный чат' : '';
+      _pendingPersonalInvite = showInvite;
       _navTab = 0;
       _minimized = false;
       await _rememberNickname(nick);
@@ -1567,6 +2547,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_busy) return;
     final nick = await _ensureProfileNickname();
     if (nick == null || nick.isEmpty || !mounted) return;
+    // Не плодим пустые личные чаты: если уже есть созданный ранее и ещё
+    // пустой личный чат, открываем его и показываем приглашение.
+    _SavedRoom? emptyRoom;
+    String? emptyPassword;
+    for (final room in _savedRooms) {
+      final meta = ProfileStore.personal[room.roomId];
+      if (meta == null || room.messages > 0 || room.link.isEmpty) continue;
+      if (!ProfileStore.isGenericPersonalTitle(meta.title)) continue;
+      final saved = await ProfileStore.personalPassword(room.roomId);
+      if (saved != null && saved.isNotEmpty) {
+        emptyRoom = room;
+        emptyPassword = saved;
+        break;
+      }
+    }
+    if (emptyRoom != null && emptyPassword != null) {
+      await _enterPersonalRoom(emptyRoom, emptyPassword, showInvite: true);
+      return;
+    }
     await _disconnectForSwitch();
     if (!mounted) return;
     final token = await _ensureAccessToken();
@@ -1578,7 +2577,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         accessToken: token,
         link: null,
         nickname: nick,
-        password: password,
+        password: '$_personalPasswordMarker$password',
       );
       _roomPassword = password;
       _pendingPersonalMode = 'create';
@@ -1618,6 +2617,35 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
     }
     if (personal && password != null && password.isNotEmpty) {
+      // Тот же собеседник уже есть в личных чатах — не создаём дубликат,
+      // а открываем существующий чат.
+      final friendNick = (parsed.nickname ?? '').trim();
+      if (friendNick.isNotEmpty) {
+        final existingId = ProfileStore.personalRoomIdForFriend(title: friendNick);
+        if (existingId != null) {
+          _SavedRoom? existing;
+          for (final room in _savedRooms) {
+            if (room.roomId == existingId) {
+              existing = room;
+              break;
+            }
+          }
+          final savedPassword = await ProfileStore.personalPassword(existingId);
+          if (existing != null &&
+              existing.link.isNotEmpty &&
+              savedPassword != null &&
+              savedPassword.isNotEmpty) {
+            _showMessage('Личный чат с $friendNick уже есть — открываю его');
+            if (_snapshot?.roomId == existing.roomId &&
+                _snapshot?.phase != 'idle') {
+              setState(() => _minimized = false);
+            } else {
+              await _enterPersonalRoom(existing, savedPassword);
+            }
+            return;
+          }
+        }
+      }
       final nick = await _ensureProfileNickname();
       if (nick == null || nick.isEmpty || !mounted) return;
       await _disconnectForSwitch();
@@ -1630,7 +2658,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           accessToken: token,
           link: link,
           nickname: nick,
-          password: password,
+          password: '$_personalPasswordMarker$password',
         );
         _roomPassword = password;
         _pendingPersonalMode = 'join';
@@ -1771,6 +2799,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final meta = ProfileStore.personal[roomId];
     final nextTitle = other.nickname.trim();
     final nextAvatar = other.avatar ?? '';
+    if (_mergingPersonalRoomId == null) {
+      final duplicateId = ProfileStore.personalRoomIdForFriend(
+        title: nextTitle,
+        avatar: nextAvatar,
+        exceptRoomId: roomId,
+      );
+      if (duplicateId != null) {
+        _mergingPersonalRoomId = roomId;
+        try {
+          await _mergeDuplicatePersonal(roomId, duplicateId, nextTitle);
+        } finally {
+          _mergingPersonalRoomId = null;
+        }
+        return;
+      }
+    }
     if (meta != null &&
         nextTitle.isNotEmpty &&
         (meta.title != nextTitle || meta.avatar != nextAvatar)) {
@@ -1781,6 +2825,80 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       );
       if (mounted) setState(() {});
     }
+  }
+
+  /// Оставляет один личный чат с собеседником: сохраняет чат с большей
+  /// историей, удаляет дубликат (и у собеседника, если чат активен).
+  Future<void> _mergeDuplicatePersonal(
+    String currentRoomId,
+    String duplicateRoomId,
+    String friendTitle,
+  ) async {
+    int messagesOf(String id) {
+      for (final room in _savedRooms) {
+        if (room.roomId == id) return room.messages;
+      }
+      return 0;
+    }
+
+    final currentMessages = messagesOf(currentRoomId);
+    final duplicateMessages = messagesOf(duplicateRoomId);
+    final ids = ProfileStore.personal.keys.toList();
+    final currentIndex = ids.indexOf(currentRoomId);
+    final duplicateIndex = ids.indexOf(duplicateRoomId);
+    final keepCurrent = currentMessages != duplicateMessages
+        ? currentMessages > duplicateMessages
+        : currentIndex >= 0 &&
+            duplicateIndex >= 0 &&
+            currentIndex < duplicateIndex;
+    final name = friendTitle.trim();
+    final label = name.isEmpty ? 'собеседником' : 'с $name';
+    if (keepCurrent) {
+      try {
+        await chatDeleteSaved(roomId: duplicateRoomId);
+      } catch (_) {}
+      await ProfileStore.removePersonal(duplicateRoomId);
+      _showMessage('Удалён дублирующий личный чат $label');
+      await _refreshSavedRooms();
+      if (mounted) setState(() {});
+      return;
+    }
+    _SavedRoom? existing;
+    for (final room in _savedRooms) {
+      if (room.roomId == duplicateRoomId) {
+        existing = room;
+        break;
+      }
+    }
+    final password = await ProfileStore.personalPassword(duplicateRoomId);
+    if (existing == null ||
+        existing.link.isEmpty ||
+        password == null ||
+        password.isEmpty) {
+      await ProfileStore.removePersonal(duplicateRoomId);
+      if (mounted) setState(() {});
+      return;
+    }
+    _showMessage('Личный чат $label уже есть — открываю его');
+    try {
+      await chatRoomAction(action: 'delete_chat', target: '', flag: false);
+    } catch (_) {
+      try {
+        await chatDisconnect();
+        await chatDeleteSaved(roomId: currentRoomId);
+      } catch (_) {}
+    }
+    await ProfileStore.removePersonal(currentRoomId);
+    _pendingPersonalMode = '';
+    _pendingPersonalPassword = '';
+    _pendingPersonalTitle = '';
+    _pendingPersonalInvite = false;
+    _replyingTo = null;
+    _roomPassword = '';
+    await _poll();
+    await _refreshSavedRooms();
+    if (!mounted) return;
+    await _enterPersonalRoom(existing, password);
   }
 
   Future<void> _syncProfileIfNeeded(_Snapshot? snap) async {
@@ -1817,11 +2935,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
       return;
     }
+    var unreadChanged = false;
     for (final message in snap.messages) {
       if (message.mine || message.id.isEmpty) continue;
       if (!_seenIncomingIds.add(message.id)) continue;
       final who = message.nickname.isEmpty ? 'Участник' : message.nickname;
       final preview = _messagePreview(message);
+      final hidden = _navTab != 0 || _minimized || !_appResumed;
+      if (hidden && snap.roomId != null) {
+        _unread[snap.roomId!] = (_unread[snap.roomId!] ?? 0) + 1;
+        unreadChanged = true;
+      }
       if (_navTab != 0 || _minimized || !_appResumed) {
         if (ProfileStore.backgroundEnabled) {
           unawaited(
@@ -1838,6 +2962,34 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           _showMessage('Новое сообщение от $who: $preview');
         }
       }
+    }
+    if (unreadChanged && mounted) setState(() {});
+  }
+
+  Future<void> _processPendingForward(_Snapshot snap) async {
+    final pending = _pendingForward;
+    if (pending == null) return;
+    if (snap.phase != 'connected' || snap.roomId != pending.roomId) return;
+    _pendingForward = null;
+    try {
+      if (pending.bytes != null && pending.bytes!.isNotEmpty) {
+        await chatSendAttachment(
+          kind: pending.kind ?? 'file',
+          name: pending.name ?? 'file',
+          mime: pending.mime ?? 'application/octet-stream',
+          data: pending.bytes!,
+          durationMs: BigInt.from(pending.durationMs),
+        );
+      }
+      final text = pending.text.trim();
+      if (text.isNotEmpty) {
+        final forwarded = '${pending.fromNick.isNotEmpty ? 'Переслано от ${pending.fromNick}:\n' : ''}$text';
+        await chatSendText(text: forwarded);
+      }
+      if (mounted) _showMessage('Сообщение переслано');
+      await _poll();
+    } catch (error) {
+      if (mounted) _showMessage(_cleanError(error));
     }
   }
 
@@ -1974,8 +3126,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
     pass.dispose();
     if (result == null || !mounted) return;
-    if (result.isEmpty) {
-      _showMessage('Введите пароль комнаты');
+    if (result.isNotEmpty && result.length < 4) {
+      _showMessage('Пароль должен быть не короче 4 символов или пустым');
       return;
     }
     final token = await _ensureAccessToken();
@@ -2095,7 +3247,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     lines.add(
       personal
           ? 'Откройте «Волну» → «Добавить друга по QR-коду» и вставьте это приглашение.'
-          : 'Откройте «Волну», нажмите «Войти» и укажите ссылку или код, ник и пароль.',
+          : 'Откройте «Волну», нажмите «Войти» и укажите ссылку или код, ник, а также пароль, если он задан.',
     );
     return lines.join('\n');
   }
@@ -2159,16 +3311,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                         height: 1.4,
                       ),
                     ),
-                    CheckboxListTile(
-                      value: includePassword,
-                      contentPadding: EdgeInsets.zero,
-                      dense: true,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      onChanged: _roomPassword.isEmpty
-                          ? null
-                          : (value) => setDialogState(
-                              () => includePassword = value ?? false,
-                            ),
+                    if (_roomPassword.isNotEmpty)
+                      CheckboxListTile(
+                        value: includePassword,
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        onChanged: (value) => setDialogState(
+                          () => includePassword = value ?? false,
+                        ),
                       title: const Text(
                         'Добавить пароль в приглашение',
                         style: TextStyle(fontSize: 12.5),
@@ -2227,16 +3378,36 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final snap = _snapshot;
-    return SafeArea(
+    final main = SafeArea(
       child: LayoutBuilder(
         builder: (context, constraints) {
           final compact = constraints.maxWidth < _compactBreakpoint;
           final padding = compact
               ? const EdgeInsets.fromLTRB(12, 10, 12, 10)
-              : const EdgeInsets.fromLTRB(22, 16, 22, 18);
+              : const EdgeInsets.fromLTRB(22, 16, 22, 22);
           return _buildBody(snap, compact, padding);
         },
       ),
+    );
+    if (!_callController.inCall && !_groupCall.inCall) return main;
+    return Stack(
+      children: [
+        main,
+        if (_callController.inCall)
+          Positioned.fill(
+            child: _CallOverlay(
+              controller: _callController,
+              snapshot: snap,
+            ),
+          )
+        else if (_groupCall.inCall)
+          Positioned.fill(
+            child: _GroupCallOverlay(
+              controller: _groupCall,
+              snapshot: snap,
+            ),
+          ),
+      ],
     );
   }
 
@@ -2286,7 +3457,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               padding.right,
               0,
             ),
-            child: body,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 190),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, animation) => FadeTransition(
+                opacity: animation,
+                child: SlideTransition(
+                  position: Tween<Offset>(
+                    begin: const Offset(0.02, 0),
+                    end: Offset.zero,
+                  ).animate(animation),
+                  child: child,
+                ),
+              ),
+              child: KeyedSubtree(
+                key: ValueKey('$_navTab-${snap.roomId ?? ''}-$_minimized'),
+                child: body,
+              ),
+            ),
           ),
         ),
         _bottomNav(),
@@ -2318,6 +3507,36 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // -------------------------------------------------------------------------
 
   Widget _bottomNav() {
+    final totalUnread = _unread.values.fold<int>(0, (sum, value) => sum + value);
+    final row = Row(
+      children: [
+        Expanded(
+          child: _navItem(
+            0,
+            Icons.chat_bubble_rounded,
+            'Чаты',
+            badge: totalUnread,
+          ),
+        ),
+        Expanded(
+          child: _navItem(1, Icons.person_rounded, 'Профиль'),
+        ),
+        Expanded(
+          child: _navItem(2, Icons.settings_rounded, 'Настройки'),
+        ),
+      ],
+    );
+    if (volnaLiquidGlass) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
+        child: VolnaGlass(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          radius: 32,
+          blur: 30,
+          child: row,
+        ),
+      );
+    }
     return Container(
       padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
       decoration: BoxDecoration(
@@ -2326,25 +3545,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           top: BorderSide(color: VolnaColors.strokeSoft.withValues(alpha: 0.7)),
         ),
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: _navItem(0, Icons.chat_bubble_rounded, 'Чаты'),
-          ),
-          Expanded(
-            child: _navItem(1, Icons.person_rounded, 'Профиль'),
-          ),
-          Expanded(
-            child: _navItem(2, Icons.settings_rounded, 'Настройки'),
-          ),
-        ],
-      ),
+      child: row,
     );
   }
 
-  Widget _navItem(int index, IconData icon, String label) {
+  Widget _navItem(int index, IconData icon, String label, {int badge = 0}) {
     final selected = _navTab == index;
-    final radius = BorderRadius.circular(15);
+    final radius = BorderRadius.circular(volnaLiquidGlass ? 26 : 15);
     return Material(
       color: Colors.transparent,
       borderRadius: radius,
@@ -2363,16 +3570,68 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           decoration: BoxDecoration(
             borderRadius: radius,
             color: selected
-                ? VolnaColors.aqua.withValues(alpha: 0.14)
+                ? (volnaLiquidGlass
+                    ? Colors.white.withValues(alpha: 0.16)
+                    : VolnaColors.aqua.withValues(alpha: 0.14))
                 : Colors.transparent,
+            border: volnaLiquidGlass
+                ? Border.all(
+                    color: selected
+                        ? Colors.white.withValues(alpha: 0.26)
+                        : Colors.transparent,
+                  )
+                : null,
+            boxShadow: volnaLiquidGlass && selected
+                ? [
+                    BoxShadow(
+                      color: VolnaColors.aqua.withValues(alpha: 0.18),
+                      blurRadius: 16,
+                      spreadRadius: -4,
+                    ),
+                  ]
+                : null,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                icon,
-                size: 21,
-                color: selected ? VolnaColors.aqua : VolnaColors.textFaint,
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(
+                    icon,
+                    size: 22,
+                    color: selected
+                        ? (volnaLiquidGlass
+                            ? VolnaColors.aquaBright
+                            : VolnaColors.aqua)
+                        : VolnaColors.textFaint,
+                  ),
+                  if (badge > 0)
+                    Positioned(
+                      right: -9,
+                      top: -5,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        constraints: const BoxConstraints(minWidth: 16),
+                        decoration: BoxDecoration(
+                          color: VolnaColors.coral,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          badge > 99 ? '99+' : '$badge',
+                          style: const TextStyle(
+                            color: Color(0xFF1C0509),
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
               const SizedBox(height: 2),
               Text(
@@ -2400,7 +3659,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _pageHeader('Чаты', showProfile: true, showAdd: true),
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
+            _chatSearchField(),
+            const SizedBox(height: 8),
             Expanded(child: _savedPanel()),
           ],
         ),
@@ -2602,8 +3863,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             ? 'iOS: фон ограничен системой — приложение остаётся на связи, '
                 'пока запущено или некоторое время после сворачивания; '
                 'уведомления приходят локально.'
-            : 'Windows: уведомления показываются внутри приложения, пока '
-                'оно запущено (в том числе со свёрнутым чатом).';
+            : 'Windows: системные уведомления Windows приходят, пока '
+                'приложение запущено (в том числе со свёрнутым чатом).';
     return VolnaCard(
       padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
       child: Column(
@@ -2698,6 +3959,62 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               height: 1.45,
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chatSearchField() {
+    final query = _chatSearchCtrl.text.trim();
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: volnaLiquidGlass
+            ? Colors.white.withValues(alpha: 0.10)
+            : VolnaColors.surfaceHigh.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: volnaLiquidGlass
+              ? Colors.white.withValues(alpha: 0.2)
+              : VolnaColors.strokeSoft,
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.search_rounded, size: 19, color: VolnaColors.textFaint),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: _chatSearchCtrl,
+              onChanged: (_) => setState(() {}),
+              style: const TextStyle(fontSize: 13.5),
+              decoration: const InputDecoration(
+                hintText: 'Поиск по чатам и группам',
+                filled: false,
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+                contentPadding: EdgeInsets.symmetric(vertical: 11),
+              ),
+            ),
+          ),
+          if (query.isNotEmpty)
+            IconButton(
+              tooltip: 'Очистить',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              onPressed: () {
+                _chatSearchCtrl.clear();
+                setState(() {});
+              },
+              icon: const Icon(
+                Icons.close_rounded,
+                size: 17,
+                color: VolnaColors.textMuted,
+              ),
+            ),
         ],
       ),
     );
@@ -2960,7 +4277,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final groupRooms = _savedRooms
         .where((room) => !ProfileStore.personal.containsKey(room.roomId))
         .toList();
-    final visible = _savedTab == 0 ? personalRooms : groupRooms;
+    final query = _chatSearchCtrl.text.trim().toLowerCase();
+    final visible = (_savedTab == 0 ? personalRooms : groupRooms)
+        .where((room) {
+          if (query.isEmpty) return true;
+          final meta = ProfileStore.personal[room.roomId];
+          final haystack = [
+            meta?.title ?? '',
+            room.nickname,
+            room.link,
+            roomCodeFromLink(room.link),
+            room.role,
+          ].join(' ').toLowerCase();
+          return haystack.contains(query);
+        })
+        .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -3253,6 +4584,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ],
                 ),
               ),
+              if ((_unread[room.roomId] ?? 0) > 0)
+                Container(
+                  margin: const EdgeInsets.only(left: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: VolnaColors.aqua,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '${_unread[room.roomId]}',
+                    style: const TextStyle(
+                      color: Color(0xFF04141A),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
               IconButton(
                 tooltip: 'Удалить',
                 visualDensity: VisualDensity.compact,
@@ -3387,6 +4735,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             failed: failed,
             compact: compact,
           ),
+        if (snap.pinnedIds.isNotEmpty && !typingCompact) ...[
+          const SizedBox(height: 8),
+          _pinnedBar(snap),
+        ],
         if (!personal && link != null && link.isNotEmpty && !typingCompact) ...[
           const SizedBox(height: 10),
           _linkBar(link),
@@ -3557,6 +4909,47 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
+          IconButton(
+            tooltip: 'Поиск по чату',
+            onPressed: connected ? () => _showChatSearch(snap) : null,
+            icon: Icon(
+              Icons.search_rounded,
+              size: 21,
+              color: connected ? VolnaColors.textMuted : VolnaColors.textFaint,
+            ),
+          ),
+          IconButton(
+            tooltip: 'Позвонить',
+            onPressed: connected &&
+                    !failed &&
+                    other != null &&
+                    !_callController.inCall
+                ? () => _startVoiceCall(other)
+                : null,
+            icon: Icon(
+              Icons.call_rounded,
+              size: 22,
+              color: connected && other != null
+                  ? VolnaColors.aqua
+                  : VolnaColors.textFaint,
+            ),
+          ),
+          IconButton(
+            tooltip: 'Видеозвонок',
+            onPressed: connected &&
+                    !failed &&
+                    other != null &&
+                    !_callController.inCall
+                ? () => _startVoiceCall(other, video: true)
+                : null,
+            icon: Icon(
+              Icons.videocam_rounded,
+              size: 23,
+              color: connected && other != null
+                  ? VolnaColors.aqua
+                  : VolnaColors.textFaint,
+            ),
+          ),
           PopupMenuButton<String>(
             tooltip: 'Действия',
             padding: EdgeInsets.zero,
@@ -3566,13 +4959,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               color: VolnaColors.textMuted,
             ),
             onSelected: (value) {
-              if (value == 'invite' && snap.link != null) {
+              if (value == 'gallery' && connected) {
+                unawaited(_showChatGallery(snap));
+              } else if (value == 'invite' && snap.link != null) {
                 _showInviteDialog(snap.link!, personal: true);
               } else if (value == 'exit') {
                 _disconnect();
               }
             },
             itemBuilder: (_) => [
+              if (connected)
+                const PopupMenuItem(
+                  value: 'gallery',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.photo_library_rounded,
+                        size: 18,
+                        color: VolnaColors.aqua,
+                      ),
+                      SizedBox(width: 8),
+                      Text('Галерея чата'),
+                    ],
+                  ),
+                ),
               if (snap.link != null && snap.link!.isNotEmpty)
                 const PopupMenuItem(
                   value: 'invite',
@@ -3902,6 +5312,41 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         color: VolnaColors.aqua,
       ),
     );
+    final searchButton = IconButton(
+      tooltip: 'Поиск по чату',
+      visualDensity: VisualDensity.compact,
+      onPressed: connected ? () => _showChatSearch(snap) : null,
+      icon: Icon(
+        Icons.search_rounded,
+        size: 20,
+        color: connected ? VolnaColors.textMuted : VolnaColors.textFaint,
+      ),
+    );
+    final galleryButton = IconButton(
+      tooltip: 'Галерея чата',
+      visualDensity: VisualDensity.compact,
+      onPressed: connected ? () => _showChatGallery(snap) : null,
+      icon: Icon(
+        Icons.photo_library_rounded,
+        size: 20,
+        color: connected ? VolnaColors.textMuted : VolnaColors.textFaint,
+      ),
+    );
+    final groupCallButton = IconButton(
+      tooltip: 'Групповой звонок',
+      visualDensity: VisualDensity.compact,
+      onPressed: connected &&
+              !failed &&
+              !_groupCall.inCall &&
+              !_callController.inCall
+          ? _startGroupCall
+          : null,
+      icon: Icon(
+        Icons.phone_in_talk_rounded,
+        size: 20,
+        color: connected ? VolnaColors.aqua : VolnaColors.textFaint,
+      ),
+    );
 
     if (compact) {
       return VolnaCard(
@@ -3924,7 +5369,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
+                galleryButton,
+                const SizedBox(width: 2),
+                groupCallButton,
+                const SizedBox(width: 2),
+                searchButton,
+                const SizedBox(width: 2),
                 minimizeButton,
                 const SizedBox(width: 2),
                 button,
@@ -3992,7 +5443,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ],
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 2),
+          galleryButton,
+          const SizedBox(width: 2),
+          groupCallButton,
+          const SizedBox(width: 2),
+          searchButton,
+          const SizedBox(width: 2),
           minimizeButton,
           const SizedBox(width: 4),
           button,
@@ -4283,25 +5740,36 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [
-                  VolnaColors.surface.withValues(alpha: 0.82),
-                  VolnaColors.surface.withValues(alpha: 0.62),
-                ],
+                colors: volnaLiquidGlass
+                    ? [
+                        Colors.white.withValues(alpha: 0.10),
+                        VolnaColors.surface.withValues(alpha: 0.22),
+                      ]
+                    : [
+                        VolnaColors.surface.withValues(alpha: 0.82),
+                        VolnaColors.surface.withValues(alpha: 0.62),
+                      ],
               ),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: VolnaColors.strokeSoft),
+              borderRadius: BorderRadius.circular(volnaLiquidGlass ? 26 : 20),
+              border: Border.all(
+                color: volnaLiquidGlass
+                    ? Colors.white.withValues(alpha: 0.18)
+                    : VolnaColors.strokeSoft,
+              ),
             ),
             clipBehavior: Clip.antiAlias,
             child: snap.messages.isEmpty
                 ? _emptyMessages(snap.phase)
                 : ListView.builder(
                     controller: _scroll,
+                    reverse: true,
                     padding: compact
-                        ? const EdgeInsets.fromLTRB(10, 12, 10, 6)
-                        : const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                        ? const EdgeInsets.fromLTRB(10, 8, 10, 12)
+                        : const EdgeInsets.fromLTRB(16, 8, 16, 14),
                     itemCount: snap.messages.length,
                     itemBuilder: (_, index) {
-                      final message = snap.messages[index];
+                      final message =
+                          snap.messages[snap.messages.length - 1 - index];
                       String? senderAvatar;
                       for (final member in snap.members) {
                         if (member.id == message.senderId) {
@@ -4309,58 +5777,114 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           break;
                         }
                       }
-                      return _MessageBubble(
-                        message: message,
-                        avatar: senderAvatar,
-                        onCancelAttachment: _cancelAttachment,
-                        canDelete: message.mine || canModerate,
-                        onDelete: () => _confirmDeleteMessage(message),
-                        onReply: () => _startReply(message),
+                      return _AnimatedMessage(
+                        key: ValueKey('msg-${message.id}'),
+                        child: _SwipeToReply(
+                          enabled: connected && message.id.isNotEmpty,
+                          onReply: () => _startReply(message),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onLongPress: () =>
+                                _showMessageMenu(message, snap, canModerate),
+                            child: _MessageBubble(
+                              message: message,
+                              avatar: senderAvatar,
+                              highlight: message.id == _highlightMessageId,
+                              onCancelAttachment: _cancelAttachment,
+                            ),
+                          ),
+                        ),
                       );
                     },
                   ),
           ),
         ),
-        if (snap.typing.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
-            child: Row(
-              children: [
-                const SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(strokeWidth: 1.8),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    snap.typing.length == 1
-                        ? '${snap.typing.first} печатает…'
-                        : '${snap.typing.join(', ')} печатают…',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: VolnaColors.aqua,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 180),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          child: snap.typing.isEmpty
+              ? const SizedBox.shrink(key: ValueKey('typing-off'))
+              : Padding(
+                  key: const ValueKey('typing-on'),
+                  padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
+                  child: Row(
+                    children: [
+                      const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 1.8),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          snap.typing.length == 1
+                              ? '${snap.typing.first} печатает…'
+                              : '${snap.typing.join(', ')} печатают…',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: VolnaColors.aqua,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            ),
+        ),
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 180),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: (child, animation) => SizeTransition(
+            sizeFactor: animation,
+            alignment: Alignment.topCenter,
+            child: FadeTransition(opacity: animation, child: child),
           ),
-        if (_replyingTo != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(6, 8, 6, 0),
-            child: _replyComposer(_replyingTo!),
-          ),
+          child: _replyingTo == null
+              ? const SizedBox.shrink(key: ValueKey('reply-off'))
+              : Padding(
+                  key: ValueKey('reply-${_replyingTo!.id}'),
+                  padding: const EdgeInsets.fromLTRB(6, 8, 6, 0),
+                  child: _replyComposer(_replyingTo!),
+                ),
+        ),
         SizedBox(height: compact ? 8 : 12),
         Container(
           padding: const EdgeInsets.all(5),
           decoration: BoxDecoration(
-            color: VolnaColors.surfaceHigh.withValues(alpha: 0.82),
-            borderRadius: BorderRadius.circular(26),
-            border: Border.all(color: VolnaColors.strokeSoft),
+            color: volnaLiquidGlass
+                ? Colors.white.withValues(alpha: 0.10)
+                : VolnaColors.surfaceHigh.withValues(alpha: 0.82),
+            gradient: volnaLiquidGlass
+                ? LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.20),
+                      VolnaColors.aqua.withValues(alpha: 0.08),
+                      Colors.white.withValues(alpha: 0.06),
+                    ],
+                  )
+                : null,
+            borderRadius: BorderRadius.circular(volnaLiquidGlass ? 28 : 26),
+            border: Border.all(
+              color: volnaLiquidGlass
+                  ? Colors.white.withValues(alpha: 0.26)
+                  : VolnaColors.strokeSoft,
+            ),
+            boxShadow: volnaLiquidGlass
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.20),
+                      blurRadius: 22,
+                      spreadRadius: -4,
+                      offset: const Offset(0, 10),
+                    ),
+                  ]
+                : null,
           ),
           child: _recording
               ? _recordingBar()
@@ -5011,18 +6535,14 @@ class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
     this.avatar,
+    this.highlight = false,
     this.onCancelAttachment,
-    this.canDelete = false,
-    this.onDelete,
-    this.onReply,
   });
 
   final _ChatMessage message;
   final String? avatar;
+  final bool highlight;
   final void Function(String uploadId)? onCancelAttachment;
-  final bool canDelete;
-  final VoidCallback? onDelete;
-  final VoidCallback? onReply;
 
   @override
   Widget build(BuildContext context) {
@@ -5035,96 +6555,83 @@ class _MessageBubble extends StatelessWidget {
             message.senderId.isEmpty ? message.nickname : message.senderId,
           );
     final initial = sender.isEmpty ? '?' : sender.substring(0, 1).toUpperCase();
-    final hasActions = (onReply != null && message.id.isNotEmpty) ||
-        (canDelete && message.id.isNotEmpty && onDelete != null);
 
+    final liquid = volnaLiquidGlass;
     final bubble = Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.fromLTRB(11, 7, 11, 6),
       constraints: const BoxConstraints(maxWidth: 520),
       decoration: BoxDecoration(
-        color: mine ? null : const Color(0xFF182835),
-        gradient: mine
-            ? const LinearGradient(
+        color: liquid ? null : (mine ? null : const Color(0xFF182835)),
+        gradient: liquid
+            ? LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [Color(0xFF1B5878), Color(0xFF13455E)],
+                colors: mine
+                    ? const [Color(0xE02C82AC), Color(0xE0176080)]
+                    : const [Color(0xD0354C6B), Color(0xCC1D2D47)],
               )
-            : null,
+            : (mine
+                ? const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF1B5878), Color(0xFF13455E)],
+                  )
+                : null),
         borderRadius: const BorderRadius.only(
-          topLeft: Radius.circular(18),
-          topRight: Radius.circular(18),
-          bottomLeft: Radius.circular(18),
-          bottomRight: Radius.circular(6),
+          topLeft: Radius.circular(20),
+          topRight: Radius.circular(20),
+          bottomLeft: Radius.circular(20),
+          bottomRight: Radius.circular(7),
         ),
         border: Border.all(
-          color: mine
-              ? Colors.white.withValues(alpha: 0.08)
-              : VolnaColors.strokeSoft.withValues(alpha: 0.7),
+          color: highlight
+              ? VolnaColors.aquaBright
+              : (liquid
+                  ? Colors.white.withValues(alpha: mine ? 0.34 : 0.22)
+                  : (mine
+                      ? Colors.white.withValues(alpha: 0.08)
+                      : VolnaColors.strokeSoft.withValues(alpha: 0.7))),
+          width: highlight ? 1.6 : 1,
         ),
+        boxShadow: highlight
+            ? [
+                BoxShadow(
+                  color: VolnaColors.aqua.withValues(alpha: 0.38),
+                  blurRadius: 22,
+                  spreadRadius: -4,
+                ),
+              ]
+            : (liquid
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.18),
+                      blurRadius: 18,
+                      spreadRadius: -6,
+                      offset: const Offset(0, 8),
+                    ),
+                    if (mine)
+                      BoxShadow(
+                        color: VolnaColors.aqua.withValues(alpha: 0.16),
+                        blurRadius: 20,
+                        spreadRadius: -8,
+                      ),
+                  ]
+                : null),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (!mine || hasActions)
-            Align(
-              alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-              child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (!mine)
-                  Flexible(
-                    child: Text(
-                      sender,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: accent,
-                      ),
-                    ),
-                  )
-                else
-                  const SizedBox.shrink(),
-                if (hasActions) ...[
-                  if (!mine) const SizedBox(width: 4),
-                  if (onReply != null && message.id.isNotEmpty)
-                    Tooltip(
-                      message: 'Ответить',
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: onReply,
-                        child: const Padding(
-                          padding: EdgeInsets.all(2),
-                          child: Icon(
-                            Icons.reply_rounded,
-                            size: 15,
-                            color: VolnaColors.textFaint,
-                          ),
-                        ),
-                      ),
-                    ),
-                  if (canDelete &&
-                      message.id.isNotEmpty &&
-                      onDelete != null) ...[
-                    const SizedBox(width: 2),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: onDelete,
-                      child: const Padding(
-                        padding: EdgeInsets.all(2),
-                        child: Icon(
-                          Icons.delete_outline_rounded,
-                          size: 15,
-                          color: VolnaColors.textFaint,
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ],
+          if (!mine)
+            Text(
+              sender,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: accent,
               ),
             ),
           if (message.reply != null) ...[
@@ -5144,7 +6651,7 @@ class _MessageBubble extends StatelessWidget {
             ),
             if (message.text.isNotEmpty) ...[
               const SizedBox(height: 5),
-              SelectableText(
+              Text(
                 message.text,
                 style: const TextStyle(
                   fontSize: 14,
@@ -5154,7 +6661,7 @@ class _MessageBubble extends StatelessWidget {
               ),
             ],
           ] else
-            SelectableText(
+            Text(
               message.text,
               style: const TextStyle(
                 fontSize: 14,
@@ -5172,9 +6679,12 @@ class _MessageBubble extends StatelessWidget {
                   _messageStatusBadge(message.status),
                   const SizedBox(width: 3),
                 ],
-                if (time.isNotEmpty)
+                if (time.isNotEmpty || message.edited)
                   Text(
-                    time,
+                    [
+                      if (message.edited) 'изменено',
+                      if (time.isNotEmpty) time,
+                    ].join(' · '),
                     style: TextStyle(
                       fontSize: 10.5,
                       color: mine
@@ -5339,9 +6849,8 @@ class _AttachmentView extends StatelessWidget {
           onCancel: onCancel,
         );
       case 'video':
-        return _FileAttachmentCard(
+        return _VideoAttachment(
           attachment: attachment,
-          isVideo: true,
           status: status,
           onCancel: onCancel,
         );
@@ -5515,6 +7024,726 @@ class _QrScannerPageState extends State<_QrScannerPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _GroupCallOverlay extends StatelessWidget {
+  const _GroupCallOverlay({required this.controller, this.snapshot});
+
+  final GroupCallController controller;
+  final _Snapshot? snapshot;
+
+  _Member? _member(String id) {
+    for (final member in snapshot?.members ?? const <_Member>[]) {
+      if (member.id == id) return member;
+    }
+    return null;
+  }
+
+  String _name(String id) {
+    final member = _member(id);
+    if (member != null && member.nickname.trim().isNotEmpty) {
+      return member.nickname.trim();
+    }
+    if (id == snapshot?.memberId) {
+      return (snapshot?.nickname ?? '').trim().isEmpty
+          ? 'Вы'
+          : '${snapshot!.nickname} (вы)';
+    }
+    return 'Участник';
+  }
+
+  String _avatar(String id) => _member(id)?.avatar ?? '';
+
+  @override
+  Widget build(BuildContext context) {
+    final call = controller.state;
+    final incoming = call.phase == GroupCallPhase.incoming;
+    final ids = call.participants.toList()..sort();
+    if (incoming && ids.isEmpty) ids.add(call.hostId);
+    final hostName = _name(call.hostId);
+    final title = incoming ? hostName : 'Групповой звонок';
+    final subtitle = incoming
+        ? 'Входящий групповой звонок'
+        : 'Участников: ${call.participants.length}';
+    return Material(
+      color: const Color(0xFF071219),
+      child: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0D2633), Color(0xFF071219)],
+          ),
+        ),
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 12),
+                if (incoming)
+                  Center(
+                    child: _AvatarView(
+                      avatar: _avatar(call.hostId),
+                      initial: hostName.isEmpty
+                          ? '?'
+                          : hostName.substring(0, 1).toUpperCase(),
+                      color: VolnaColors.aqua,
+                      size: 118,
+                    ),
+                  )
+                else
+                  Expanded(
+                    child: Center(
+                      child: SingleChildScrollView(
+                        child: Wrap(
+                          spacing: 18,
+                          runSpacing: 18,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            for (final id in ids)
+                              SizedBox(
+                                width: 88,
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    _AvatarView(
+                                      avatar: _avatar(id),
+                                      initial: _name(id).isEmpty
+                                          ? '?'
+                                          : _name(id)
+                                              .substring(0, 1)
+                                              .toUpperCase(),
+                                      color: VolnaColors.aqua,
+                                      size: 64,
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      _name(id),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: VolnaColors.textMuted,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (incoming) ...[
+                  const SizedBox(height: 20),
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: VolnaColors.text,
+                      fontSize: 24,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Text(
+                  subtitle,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: VolnaColors.textMuted,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (incoming) const Spacer(),
+                const SizedBox(height: 14),
+                const Text(
+                  'Групповой голосовой звонок · WebRTC',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: VolnaColors.textFaint, fontSize: 11.5),
+                ),
+                const SizedBox(height: 20),
+                if (incoming)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _button(
+                        icon: Icons.call_end_rounded,
+                        label: 'Отклонить',
+                        color: VolnaColors.coral,
+                        onTap: () => unawaited(controller.declineCall()),
+                      ),
+                      _button(
+                        icon: Icons.call_rounded,
+                        label: 'Принять',
+                        color: VolnaColors.aqua,
+                        onTap: () => unawaited(controller.acceptCall()),
+                      ),
+                    ],
+                  )
+                else
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _button(
+                        icon: call.muted
+                            ? Icons.mic_off_rounded
+                            : Icons.mic_rounded,
+                        label: call.muted ? 'Вкл. микрофон' : 'Микрофон',
+                        color: call.muted
+                            ? VolnaColors.amber
+                            : VolnaColors.surfaceHigh,
+                        iconColor: VolnaColors.text,
+                        onTap: () => unawaited(controller.toggleMute()),
+                      ),
+                      _button(
+                        icon: Icons.call_end_rounded,
+                        label: 'Завершить',
+                        color: VolnaColors.coral,
+                        onTap: () => unawaited(controller.hangUp()),
+                      ),
+                      _button(
+                        icon: call.speaker
+                            ? Icons.volume_up_rounded
+                            : Icons.volume_down_rounded,
+                        label: 'Динамик',
+                        color: call.speaker
+                            ? VolnaColors.aqua
+                            : VolnaColors.surfaceHigh,
+                        iconColor: VolnaColors.text,
+                        onTap: () => unawaited(controller.toggleSpeaker()),
+                      ),
+                    ],
+                  ),
+                const SizedBox(height: 18),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _button({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+    Color iconColor = const Color(0xFF06151B),
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Material(
+          color: color,
+          shape: const CircleBorder(),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onTap,
+            child: SizedBox(
+              width: 64,
+              height: 64,
+              child: Icon(icon, size: 28, color: iconColor),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          label,
+          style: const TextStyle(color: VolnaColors.textMuted, fontSize: 12),
+        ),
+      ],
+    );
+  }
+}
+
+class _AnimatedMessage extends StatefulWidget {
+  const _AnimatedMessage({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<_AnimatedMessage> createState() => _AnimatedMessageState();
+}
+
+class _AnimatedMessageState extends State<_AnimatedMessage>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _opacity;
+  late final Animation<Offset> _slide;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 230),
+    )..forward();
+    final curved = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutCubic,
+    );
+    _opacity = curved;
+    _slide = Tween<Offset>(
+      begin: const Offset(0, 0.06),
+      end: Offset.zero,
+    ).animate(curved);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacity,
+      child: SlideTransition(position: _slide, child: widget.child),
+    );
+  }
+}
+
+class _SwipeToReply extends StatefulWidget {
+  const _SwipeToReply({
+    required this.child,
+    required this.enabled,
+    this.onReply,
+  });
+
+  final Widget child;
+  final bool enabled;
+  final VoidCallback? onReply;
+
+  @override
+  State<_SwipeToReply> createState() => _SwipeToReplyState();
+}
+
+class _SwipeToReplyState extends State<_SwipeToReply> {
+  static const double _maxDrag = 84;
+  static const double _threshold = 54;
+  double _drag = 0;
+  bool _dragging = false;
+
+  void _onUpdate(DragUpdateDetails details) {
+    if (!widget.enabled) return;
+    final next = (_drag - details.delta.dx).clamp(0.0, _maxDrag);
+    if (next == _drag) return;
+    setState(() {
+      _dragging = true;
+      _drag = next;
+    });
+  }
+
+  void _onEnd(DragEndDetails details) {
+    if (!widget.enabled) return;
+    final velocity = details.primaryVelocity ?? 0;
+    final triggered =
+        _drag >= _threshold || (velocity < -650 && _drag > 20);
+    if (triggered) {
+      HapticFeedback.mediumImpact();
+      widget.onReply?.call();
+    }
+    setState(() {
+      _dragging = false;
+      _drag = 0;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = (_drag / _threshold).clamp(0.0, 1.0);
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        if (progress > 0)
+          Positioned(
+            right: 12,
+            top: 0,
+            bottom: 8,
+            child: Center(
+              child: Opacity(
+                opacity: progress,
+                child: Transform.scale(
+                  scale: 0.65 + progress * 0.35,
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: VolnaColors.aqua.withValues(alpha: 0.18),
+                      border: Border.all(
+                        color: VolnaColors.aqua.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.reply_rounded,
+                      size: 19,
+                      color: VolnaColors.aqua,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragUpdate: _onUpdate,
+          onHorizontalDragEnd: _onEnd,
+          onHorizontalDragCancel: () {
+            if (_drag != 0) setState(() => _drag = 0);
+          },
+          child: TweenAnimationBuilder<double>(
+            tween: Tween<double>(begin: 0, end: _drag),
+            duration:
+                _dragging ? Duration.zero : const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            builder: (context, value, child) => Transform.translate(
+              offset: Offset(-value, 0),
+              child: child,
+            ),
+            child: widget.child,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CallOverlay extends StatefulWidget {
+  const _CallOverlay({required this.controller, this.snapshot});
+
+  final VoiceCallController controller;
+  final _Snapshot? snapshot;
+
+  @override
+  State<_CallOverlay> createState() => _CallOverlayState();
+}
+
+class _CallOverlayState extends State<_CallOverlay> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String _duration(DateTime? since) {
+    if (since == null) return '';
+    final elapsed = DateTime.now().difference(since);
+    final total = elapsed.inSeconds < 0 ? 0 : elapsed.inSeconds;
+    final minutes = total ~/ 60;
+    final seconds = total % 60;
+    if (minutes >= 60) {
+      final hours = minutes ~/ 60;
+      return '${_two(hours)}:${_two(minutes % 60)}:${_two(seconds)}';
+    }
+    return '${_two(minutes)}:${_two(seconds)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final call = widget.controller.state;
+    final snap = widget.snapshot;
+    _Member? peer;
+    if (snap != null) {
+      for (final member in snap.members) {
+        if (member.id == call.peerId) {
+          peer = member;
+          break;
+        }
+      }
+    }
+    final meta = snap?.roomId == null ? null : ProfileStore.personal[snap!.roomId];
+    final name = (peer?.nickname ?? '').trim().isNotEmpty
+        ? peer!.nickname.trim()
+        : (call.peerName.trim().isNotEmpty
+            ? call.peerName.trim()
+            : (meta?.title.trim().isNotEmpty == true
+                ? meta!.title.trim()
+                : 'Собеседник'));
+    final avatar = (peer?.avatar ?? '').isNotEmpty
+        ? peer!.avatar!
+        : (meta?.avatar ?? '');
+    final videoActive = call.video && call.phase != CallPhase.incoming;
+    final hasRemoteVideo = widget.controller.remoteRenderer.srcObject != null;
+    final subtitle = switch (call.phase) {
+      CallPhase.incoming => call.video ? 'Входящий видеозвонок' : 'Входящий звонок',
+      CallPhase.outgoing => call.video ? 'Видеовызов…' : 'Вызов…',
+      CallPhase.connecting => 'Соединение…',
+      CallPhase.active => _duration(call.connectedAt),
+      CallPhase.idle => '',
+    };
+    final gradientBackground = Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF0D2633), Color(0xFF071219)],
+        ),
+      ),
+    );
+    return Material(
+      color: const Color(0xFF071219),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (videoActive)
+            Container(
+              color: Colors.black,
+              alignment: Alignment.center,
+              child: hasRemoteVideo
+                  ? RTCVideoView(
+                      widget.controller.remoteRenderer,
+                      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                      mirror: false,
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _AvatarView(
+                          avatar: avatar,
+                          initial: name.isEmpty
+                              ? '?'
+                              : name.substring(0, 1).toUpperCase(),
+                          color: VolnaColors.aqua,
+                          size: 112,
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          name,
+                          style: const TextStyle(
+                            color: VolnaColors.text,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ],
+                    ),
+            )
+          else
+            gradientBackground,
+          if (videoActive)
+            IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.35),
+                      Colors.transparent,
+                      Colors.black.withValues(alpha: 0.72),
+                    ],
+                    stops: const [0.0, 0.4, 1.0],
+                  ),
+                ),
+              ),
+            ),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(height: videoActive ? 8 : 24),
+                  if (!videoActive) ...[
+                    Center(
+                      child: _AvatarView(
+                        avatar: avatar,
+                        initial: name.isEmpty
+                            ? '?'
+                            : name.substring(0, 1).toUpperCase(),
+                        color: VolnaColors.aqua,
+                        size: 118,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+                  Text(
+                    name,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: VolnaColors.text,
+                      fontSize: 24,
+                      fontWeight: FontWeight.w800,
+                      shadows: [Shadow(color: Colors.black54, blurRadius: 12)],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    subtitle,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: call.phase == CallPhase.active
+                          ? VolnaColors.aqua
+                          : VolnaColors.textMuted,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      shadows: const [Shadow(color: Colors.black54, blurRadius: 10)],
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    call.video
+                        ? 'Видеозвонок · сквозное шифрование WebRTC'
+                        : 'Голосовой звонок · сквозное шифрование WebRTC',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: VolnaColors.textFaint,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  if (call.phase == CallPhase.incoming)
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _callButton(
+                          icon: Icons.call_end_rounded,
+                          label: 'Отклонить',
+                          color: VolnaColors.coral,
+                          onTap: () => unawaited(widget.controller.declineCall()),
+                        ),
+                        _callButton(
+                          icon: call.video
+                              ? Icons.videocam_rounded
+                              : Icons.call_rounded,
+                          label: 'Принять',
+                          color: VolnaColors.aqua,
+                          onTap: () => unawaited(widget.controller.acceptCall()),
+                        ),
+                      ],
+                    )
+                  else
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _callButton(
+                          icon: call.muted
+                              ? Icons.mic_off_rounded
+                              : Icons.mic_rounded,
+                          label: call.muted ? 'Вкл. микрофон' : 'Микрофон',
+                          color: call.muted
+                              ? VolnaColors.amber
+                              : VolnaColors.surfaceHigh,
+                          iconColor: VolnaColors.text,
+                          onTap: () => unawaited(widget.controller.toggleMute()),
+                        ),
+                        if (videoActive)
+                          _callButton(
+                            icon: call.cameraOn
+                                ? Icons.videocam_rounded
+                                : Icons.videocam_off_rounded,
+                            label: 'Камера',
+                            color: call.cameraOn
+                                ? VolnaColors.aqua
+                                : VolnaColors.surfaceHigh,
+                            iconColor: call.cameraOn
+                                ? const Color(0xFF06151B)
+                                : VolnaColors.text,
+                            onTap: () =>
+                                unawaited(widget.controller.toggleCamera()),
+                          ),
+                        _callButton(
+                          icon: Icons.call_end_rounded,
+                          label: 'Завершить',
+                          color: VolnaColors.coral,
+                          onTap: () => unawaited(widget.controller.hangUp()),
+                        ),
+                        _callButton(
+                          icon: call.speaker
+                              ? Icons.volume_up_rounded
+                              : Icons.volume_down_rounded,
+                          label: 'Динамик',
+                          color: call.speaker
+                              ? VolnaColors.aqua
+                              : VolnaColors.surfaceHigh,
+                          iconColor: VolnaColors.text,
+                          onTap: () =>
+                              unawaited(widget.controller.toggleSpeaker()),
+                        ),
+                      ],
+                    ),
+                  const SizedBox(height: 18),
+                ],
+              ),
+            ),
+          ),
+          if (videoActive && call.cameraOn && widget.controller.localRenderer.srcObject != null)
+            Positioned(
+              top: 0,
+              right: 12,
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: SizedBox(
+                      width: 104,
+                      height: 148,
+                      child: RTCVideoView(
+                        widget.controller.localRenderer,
+                        objectFit:
+                            RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                        mirror: true,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _callButton({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+    Color iconColor = const Color(0xFF06151B),
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Material(
+          color: color,
+          shape: const CircleBorder(),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onTap,
+            child: SizedBox(
+              width: 64,
+              height: 64,
+              child: Icon(icon, size: 28, color: iconColor),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          label,
+          style: const TextStyle(color: VolnaColors.textMuted, fontSize: 12),
+        ),
+      ],
     );
   }
 }
@@ -5709,12 +7938,29 @@ class _ImageAttachment extends StatelessWidget {
                             Positioned(
                               right: 4,
                               top: 4,
-                              child: IconButton(
-                                icon: const Icon(
-                                  Icons.close_rounded,
-                                  color: Colors.white,
-                                ),
-                                onPressed: () => Navigator.pop(dialogContext),
+                              child: Row(
+                                children: [
+                                  IconButton(
+                                    tooltip: 'Сохранить в галерею',
+                                    icon: const Icon(
+                                      Icons.download_rounded,
+                                      color: Colors.white,
+                                    ),
+                                    onPressed: () => _saveAttachment(
+                                      dialogContext,
+                                      attachment,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Закрыть',
+                                    icon: const Icon(
+                                      Icons.close_rounded,
+                                      color: Colors.white,
+                                    ),
+                                    onPressed: () =>
+                                        Navigator.pop(dialogContext),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
@@ -5780,6 +8026,38 @@ class _ImageAttachment extends StatelessWidget {
   }
 }
 
+void _showSnack(BuildContext context, String text) {
+  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+    SnackBar(content: Text(text)),
+  );
+}
+
+Future<void> _saveAttachment(
+  BuildContext context,
+  _ChatAttachment attachment,
+) async {
+  final path = attachment.path;
+  if (path == null || path.isEmpty) {
+    _showSnack(context, 'Вложение ещё не готово');
+    return;
+  }
+  try {
+    final message = await MediaTools.saveAttachment(
+      path: path,
+      name: attachment.name,
+      mime: attachment.mime,
+      kind: attachment.kind,
+    );
+    if (message != null && context.mounted) {
+      _showSnack(context, message);
+    }
+  } catch (error) {
+    if (context.mounted) {
+      _showSnack(context, 'Не удалось сохранить: ${_cleanError(error)}');
+    }
+  }
+}
+
 Future<void> _openAttachment(BuildContext context, String path) async {
   try {
     final result = await OpenFilex.open(path);
@@ -5795,6 +8073,439 @@ Future<void> _openAttachment(BuildContext context, String path) async {
       );
     }
   }
+}
+
+String _fileExtension(String name) {
+  final dot = name.lastIndexOf('.');
+  if (dot < 0 || dot + 1 >= name.length) return '';
+  final ext = name.substring(dot + 1).toUpperCase();
+  return ext.length > 5 ? ext.substring(0, 5) : ext;
+}
+
+bool _isTextDocument(String name, String mime) {
+  final lowerMime = mime.toLowerCase();
+  if (lowerMime.startsWith('text/') ||
+      lowerMime == 'application/json' ||
+      lowerMime == 'application/xml') {
+    return true;
+  }
+  const exts = {
+    'txt',
+    'md',
+    'csv',
+    'json',
+    'log',
+    'xml',
+    'yaml',
+    'yml',
+    'ini',
+    'cfg',
+    'dart',
+    'js',
+    'ts',
+    'py',
+    'kt',
+    'rs',
+    'html',
+    'css',
+    'sql',
+  };
+  return exts.contains(_fileExtension(name).toLowerCase());
+}
+
+Color _fileAccent(String ext, String mime) {
+  if (mime.startsWith('image/')) return VolnaColors.aqua;
+  if (mime.startsWith('video/')) return VolnaColors.violet;
+  if (mime.startsWith('audio/')) return VolnaColors.coral;
+  switch (ext) {
+    case 'PDF':
+      return const Color(0xFFE2574C);
+    case 'ZIP':
+    case 'RAR':
+    case '7Z':
+    case 'GZ':
+      return VolnaColors.violet;
+    case 'DOC':
+    case 'DOCX':
+    case 'RTF':
+    case 'ODT':
+      return const Color(0xFF5B9BFF);
+    case 'XLS':
+    case 'XLSX':
+    case 'CSV':
+      return const Color(0xFF44B678);
+    case 'PPT':
+    case 'PPTX':
+      return VolnaColors.amber;
+    case 'TXT':
+    case 'MD':
+    case 'JSON':
+    case 'XML':
+    case 'LOG':
+      return VolnaColors.aqua;
+    default:
+      return VolnaColors.amber;
+  }
+}
+
+class _TextFilePreview extends StatelessWidget {
+  const _TextFilePreview({required this.path});
+
+  final String path;
+
+  Future<String?> _load() async {
+    try {
+      final file = File(path);
+      final bytes = await file
+          .openRead(0, 1400)
+          .fold<List<int>>(<int>[], (acc, chunk) => acc..addAll(chunk));
+      final text = utf8
+          .decode(bytes, allowMalformed: true)
+          .replaceAll('\r\n', '\n')
+          .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '');
+      return text
+          .split('\n')
+          .take(6)
+          .join('\n')
+          .trim();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<String?>(
+      future: _load(),
+      builder: (context, snapshot) {
+        final text = snapshot.data;
+        if (text == null || text.isEmpty) return const SizedBox.shrink();
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.22),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            text,
+            maxLines: 6,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 11,
+              height: 1.35,
+              color: VolnaColors.textMuted,
+              fontFamily: 'monospace',
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _VideoThumb extends StatefulWidget {
+  const _VideoThumb({
+    required this.path,
+    this.width,
+    this.height,
+    this.fit = BoxFit.cover,
+    this.showPlay = false,
+    this.large = false,
+  });
+
+  final String path;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+  final bool showPlay;
+  final bool large;
+
+  @override
+  State<_VideoThumb> createState() => _VideoThumbState();
+}
+
+class _VideoThumbState extends State<_VideoThumb> {
+  Future<Uint8List?>? _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = MediaTools.videoThumbnail(widget.path);
+  }
+
+  @override
+  void didUpdateWidget(covariant _VideoThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) {
+      _future = MediaTools.videoThumbnail(widget.path);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fill = widget.width == null && widget.height == null;
+    final width = widget.width ?? (fill ? double.infinity : null);
+    final height = widget.height ?? (fill ? double.infinity : null);
+    return FutureBuilder<Uint8List?>(
+      future: _future,
+      builder: (context, snapshot) {
+        final data = snapshot.data;
+        Widget content;
+        if (data != null && data.isNotEmpty) {
+          content = Image.memory(
+            data,
+            width: width,
+            height: height,
+            fit: widget.fit,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => _placeholder(false, width, height),
+          );
+        } else {
+          content = _placeholder(
+            snapshot.connectionState == ConnectionState.waiting,
+            width,
+            height,
+          );
+        }
+        if (widget.showPlay) {
+          content = Stack(
+            alignment: Alignment.center,
+            children: [
+              content,
+              Container(
+                padding: EdgeInsets.all(widget.large ? 12 : 8),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.55),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.play_arrow_rounded,
+                  color: Colors.white,
+                  size: widget.large ? 40 : 26,
+                ),
+              ),
+            ],
+          );
+        }
+        if (fill) return SizedBox.expand(child: content);
+        return content;
+      },
+    );
+  }
+
+  Widget _placeholder(bool loading, double? width, double? height) {
+    return Container(
+      width: width,
+      height: height,
+      constraints: widget.width == null && widget.height == null
+          ? const BoxConstraints.expand()
+          : null,
+      color: VolnaColors.surfaceSoft,
+      alignment: Alignment.center,
+      child: loading
+          ? SizedBox(
+              width: widget.large ? 34 : 22,
+              height: widget.large ? 34 : 22,
+              child: const CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(
+              Icons.movie_rounded,
+              color: VolnaColors.textFaint,
+              size: widget.large ? 64 : 34,
+            ),
+    );
+  }
+}
+
+class _VideoAttachment extends StatelessWidget {
+  const _VideoAttachment({
+    required this.attachment,
+    required this.status,
+    this.onCancel,
+  });
+
+  final _ChatAttachment attachment;
+  final String? status;
+  final VoidCallback? onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    if (attachment.cancelled) return _cancelledAttachmentCard(attachment);
+    final path = attachment.path;
+    if (path == null) {
+      return _attachmentProgress(attachment, 'Загрузка видео…');
+    }
+    final sending = status == 'sending';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Stack(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: GestureDetector(
+                onTap: sending ? null : () => _openVideoPreview(context, attachment),
+                child: _VideoThumb(
+                  path: path,
+                  width: 260,
+                  height: 165,
+                  fit: BoxFit.cover,
+                  showPlay: true,
+                ),
+              ),
+            ),
+            if (sending)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(8, 18, 8, 6),
+                  decoration: BoxDecoration(
+                    borderRadius: const BorderRadius.vertical(
+                      bottom: Radius.circular(10),
+                    ),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: 0.7),
+                      ],
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _uploadProgressLine(attachment),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Отправка… ${(attachment.progress * 100).round()}%',
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (sending)
+              Positioned(
+                right: 6,
+                top: 6,
+                child: _cancelUploadButton(onCancel),
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '${attachment.name} · ${formatBytes(attachment.size)}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 11, color: VolnaColors.textFaint),
+        ),
+        if (!attachment.complete || sending) ...[
+          const SizedBox(height: 6),
+          _uploadProgressLine(attachment),
+        ] else
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton.icon(
+                onPressed: () => _saveAttachment(context, attachment),
+                icon: const Icon(Icons.download_rounded, size: 16),
+                label: const Text('Сохранить'),
+              ),
+              TextButton.icon(
+                onPressed: () => _openAttachment(context, path),
+                icon: const Icon(Icons.play_circle_rounded, size: 16),
+                label: const Text('Открыть'),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+Future<void> _openVideoPreview(
+  BuildContext context,
+  _ChatAttachment attachment,
+) async {
+  final path = attachment.path;
+  if (path == null) return;
+  await showDialog<void>(
+    context: context,
+    barrierColor: Colors.black.withValues(alpha: 0.86),
+    builder: (ctx) => Dialog(
+      backgroundColor: Colors.black,
+      insetPadding: const EdgeInsets.all(12),
+      child: Stack(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 8, 58),
+            child: Center(
+              child: _VideoThumb(
+                path: path,
+                fit: BoxFit.contain,
+                showPlay: true,
+                large: true,
+              ),
+            ),
+          ),
+          Positioned(
+            right: 4,
+            top: 4,
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'Сохранить',
+                  onPressed: () => _saveAttachment(ctx, attachment),
+                  icon: const Icon(
+                    Icons.download_rounded,
+                    color: Colors.white,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Закрыть',
+                  onPressed: () => Navigator.pop(ctx),
+                  icon: const Icon(Icons.close_rounded, color: Colors.white),
+                ),
+              ],
+            ),
+          ),
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: 10,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                FilledButton.icon(
+                  onPressed: () => _openAttachment(ctx, path),
+                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: const Text('Смотреть'),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: () => _saveAttachment(ctx, attachment),
+                  icon: const Icon(Icons.download_rounded, size: 17),
+                  label: const Text('В галерею'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    side: const BorderSide(color: Colors.white54),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 class _FileAttachmentCard extends StatelessWidget {
@@ -5815,7 +8526,15 @@ class _FileAttachmentCard extends StatelessWidget {
     if (attachment.cancelled) return _cancelledAttachmentCard(attachment);
     final path = attachment.path;
     final sending = status == 'sending';
-    final color = isVideo ? VolnaColors.violet : VolnaColors.amber;
+    final ext = _fileExtension(attachment.name);
+    final color = _fileAccent(ext, attachment.mime);
+    final kindLabel = isVideo
+        ? 'Видео'
+        : ext.isNotEmpty
+            ? 'Документ $ext'
+            : 'Файл';
+    final isText = _isTextDocument(attachment.name, attachment.mime);
+    final ready = !sending && attachment.complete && path != null;
     return Container(
       width: 260,
       padding: const EdgeInsets.all(10),
@@ -5830,20 +8549,29 @@ class _FileAttachmentCard extends StatelessWidget {
           Row(
             children: [
               Container(
-                width: 38,
-                height: 38,
+                width: 42,
+                height: 42,
                 decoration: BoxDecoration(
                   color: color.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(10),
                 ),
                 alignment: Alignment.center,
-                child: Icon(
-                  isVideo
-                      ? Icons.movie_rounded
-                      : Icons.insert_drive_file_rounded,
-                  color: color,
-                  size: 20,
-                ),
+                child: ext.isEmpty
+                    ? Icon(
+                        isVideo
+                            ? Icons.movie_rounded
+                            : Icons.insert_drive_file_rounded,
+                        color: color,
+                        size: 21,
+                      )
+                    : Text(
+                        ext,
+                        style: TextStyle(
+                          color: color,
+                          fontSize: ext.length > 4 ? 9.5 : 11,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
               ),
               const SizedBox(width: 9),
               Expanded(
@@ -5862,7 +8590,7 @@ class _FileAttachmentCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${isVideo ? 'Видео' : 'Файл'} · ${formatBytes(attachment.size)}'
+                      '$kindLabel · ${formatBytes(attachment.size)}'
                       '${sending ? ' · отправка ${(attachment.progress * 100).round()}%' : (attachment.complete ? '' : ' · загрузка ${(attachment.progress * 100).round()}%')}',
                       style: const TextStyle(
                         fontSize: 10.5,
@@ -5878,23 +8606,34 @@ class _FileAttachmentCard extends StatelessWidget {
               ],
             ],
           ),
+          if (ready && isText) ...[
+            const SizedBox(height: 8),
+            _TextFilePreview(path: path),
+          ],
           if (!attachment.complete || sending) ...[
             const SizedBox(height: 8),
             _uploadProgressLine(attachment),
           ] else if (path != null) ...[
-            const SizedBox(height: 6),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: () => _openAttachment(context, path),
-                icon: Icon(
-                  isVideo
-                      ? Icons.play_circle_rounded
-                      : Icons.open_in_new_rounded,
-                  size: 16,
+            const SizedBox(height: 4),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton.icon(
+                  onPressed: () => _saveAttachment(context, attachment),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: const Text('Сохранить'),
                 ),
-                label: Text(isVideo ? 'Открыть видео' : 'Открыть'),
-              ),
+                TextButton.icon(
+                  onPressed: () => _openAttachment(context, path),
+                  icon: Icon(
+                    isVideo
+                        ? Icons.play_circle_rounded
+                        : Icons.open_in_new_rounded,
+                    size: 16,
+                  ),
+                  label: Text(isVideo ? 'Открыть видео' : 'Открыть'),
+                ),
+              ],
             ),
           ],
         ],
@@ -6246,6 +8985,11 @@ class _Snapshot {
     required this.canApprove,
     required this.ownerless,
     required this.typing,
+    required this.pinnedIds,
+    required this.callSignals,
+    required this.turnUsername,
+    required this.turnPassword,
+    required this.turnServers,
     required this.pending,
     required this.messages,
     required this.status,
@@ -6266,6 +9010,11 @@ class _Snapshot {
   final bool canApprove;
   final bool ownerless;
   final List<String> typing;
+  final List<String> pinnedIds;
+  final List<_CallSignal> callSignals;
+  final String? turnUsername;
+  final String? turnPassword;
+  final List<String> turnServers;
   final List<_Pending> pending;
   final List<_ChatMessage> messages;
   final String? status;
@@ -6294,6 +9043,18 @@ class _Snapshot {
       typing: ((json['typing'] as List<dynamic>?) ?? const <dynamic>[])
           .whereType<String>()
           .toList(),
+      pinnedIds: ((json['pinned_ids'] as List<dynamic>?) ?? const <dynamic>[])
+          .whereType<String>()
+          .toList(),
+      callSignals: ((json['call_signals'] as List<dynamic>?) ?? const <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .map(_CallSignal.fromJson)
+          .toList(),
+      turnUsername: json['turn_username'] as String?,
+      turnPassword: json['turn_password'] as String?,
+      turnServers: ((json['turn_servers'] as List<dynamic>?) ?? const <dynamic>[])
+          .whereType<String>()
+          .toList(),
       pending: ((json['pending'] as List<dynamic>?) ?? const <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .map(_Pending.fromJson)
@@ -6304,6 +9065,44 @@ class _Snapshot {
           .toList(),
       status: json['status'] as String?,
       error: json['error'] as String?,
+    );
+  }
+}
+
+class _PendingForward {
+  const _PendingForward({
+    required this.roomId,
+    required this.fromNick,
+    required this.text,
+    this.bytes,
+    this.kind,
+    this.name,
+    this.mime,
+    this.durationMs = 0,
+  });
+
+  final String roomId;
+  final String fromNick;
+  final String text;
+  final Uint8List? bytes;
+  final String? kind;
+  final String? name;
+  final String? mime;
+  final int durationMs;
+}
+
+class _CallSignal {
+  const _CallSignal({required this.id, required this.fromId, required this.data});
+
+  final int id;
+  final String fromId;
+  final String data;
+
+  factory _CallSignal.fromJson(Map<String, dynamic> json) {
+    return _CallSignal(
+      id: _asInt(json['id']),
+      fromId: json['from_id'] as String? ?? '',
+      data: json['data'] as String? ?? '',
     );
   }
 }
@@ -6418,6 +9217,7 @@ class _ChatMessage {
     this.attachment,
     this.reply,
     this.status,
+    this.edited = false,
   });
 
   final String id;
@@ -6429,6 +9229,7 @@ class _ChatMessage {
   final _ChatAttachment? attachment;
   final _ChatReply? reply;
   final String? status;
+  final bool edited;
 
   factory _ChatMessage.fromJson(Map<String, dynamic> json) {
     final rawAttachment = json['attachment'];
@@ -6447,6 +9248,7 @@ class _ChatMessage {
           ? _ChatReply.fromJson(rawReply)
           : null,
       status: json['status'] as String?,
+      edited: json['edited'] as bool? ?? false,
     );
   }
 }

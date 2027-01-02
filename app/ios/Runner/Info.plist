@@ -54,7 +54,13 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Камера нужна, чтобы отсканировать QR-код приглашения друга.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Доступ к фото и видео нужен, чтобы отправлять их в комнату.</string>
+	<string>Доступ к фото и видео нужен, чтобы отправлять их в комнату и сохранять в галерею.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Доступ нужен, чтобы сохранять фото и видео из чата в галерею.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

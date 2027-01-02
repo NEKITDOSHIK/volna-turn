@@ -1,3 +1,4 @@
+import AVFoundation
 import Flutter
 import UIKit
 import UserNotifications
@@ -19,6 +20,95 @@ import WebKit
     }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VolnaBackground") {
       VolnaBackground.register(with: registrar)
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VolnaMedia") {
+      VolnaMedia.register(with: registrar)
+    }
+  }
+}
+
+/// Сжатие видео перед отправкой на iOS (AVAssetExportSession, 720p).
+final class VolnaMedia: NSObject, FlutterPlugin {
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "ru.volna/media",
+      binaryMessenger: registrar.messenger()
+    )
+    registrar.addMethodCallDelegate(VolnaMedia(), channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "compressVideo":
+      guard
+        let args = call.arguments as? [String: Any],
+        let path = args["path"] as? String,
+        !path.isEmpty
+      else {
+        result(
+          FlutterError(
+            code: "bad_args",
+            message: "Не передан путь к видео.",
+            details: nil
+          )
+        )
+        return
+      }
+      compressVideo(path: path, result: result)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func compressVideo(path: String, result: @escaping FlutterResult) {
+    guard FileManager.default.fileExists(atPath: path) else {
+      result(
+        FlutterError(
+          code: "not_found",
+          message: "Видеофайл не найден.",
+          details: nil
+        )
+      )
+      return
+    }
+    let inputUrl = URL(fileURLWithPath: path)
+    let outputUrl = FileManager.default.temporaryDirectory
+      .appendingPathComponent("volna_video_\(UUID().uuidString).mp4")
+    try? FileManager.default.removeItem(at: outputUrl)
+    let asset = AVURLAsset(url: inputUrl)
+    guard let export = AVAssetExportSession(
+      asset: asset,
+      presetName: AVAssetExportPreset1280x720
+    ) else {
+      result(
+        FlutterError(
+          code: "compress_failed",
+          message: "Не удалось подготовить сжатие видео.",
+          details: nil
+        )
+      )
+      return
+    }
+    export.outputURL = outputUrl
+    export.outputFileType = .mp4
+    export.shouldOptimizeForNetworkUse = true
+    export.exportAsynchronously {
+      DispatchQueue.main.async {
+        if export.status == .completed,
+          FileManager.default.fileExists(atPath: outputUrl.path)
+        {
+          result(outputUrl.path)
+        } else {
+          try? FileManager.default.removeItem(at: outputUrl)
+          result(
+            FlutterError(
+              code: "compress_failed",
+              message: export.error?.localizedDescription ?? "Не удалось сжать видео.",
+              details: nil
+            )
+          )
+        }
+      }
     }
   }
 }
@@ -54,6 +144,12 @@ final class VolnaBackground: NSObject, FlutterPlugin, UNUserNotificationCenterDe
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
+    case "liquidGlassEnabled":
+      // Как в системных приложениях: «жидкое стекло» доступно на iOS 26+,
+      // если пользователь не включил «Уменьшение прозрачности».
+      let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+      let enabled = major >= 26 && !UIAccessibility.isReduceTransparencyEnabled
+      result(enabled)
     case "requestNotificationPermission":
       UNUserNotificationCenter.current().requestAuthorization(
         options: [.alert, .badge, .sound]

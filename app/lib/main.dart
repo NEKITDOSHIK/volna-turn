@@ -2,12 +2,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'background/background_service.dart';
 import 'rooms/room_screen.dart';
 import 'ui/volna_theme.dart';
 import 'ui/volna_widgets.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  volnaLiquidGlass = await BackgroundService.isLiquidGlassEnabled();
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       // Тёмный фон приложения: светлые часы и индикаторы на iOS/Android.

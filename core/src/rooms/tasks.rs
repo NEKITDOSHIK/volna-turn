@@ -127,6 +127,8 @@ pub struct OwnerJob {
     pub room_key: [u8; 32],
     /// Saved encrypted room data when the owner reopens an existing room.
     pub existing_file: Option<StoredFile>,
+    /// Personal chat marker (from the UI password prefix).
+    pub personal: bool,
 }
 
 pub async fn run_prepare_owner(job: OwnerJob, tx: mpsc::UnboundedSender<Message>) {
@@ -209,6 +211,7 @@ async fn prepare_owner_inner(
     let owner_id = job.owner_id.clone();
     let room_key_hex = hex::encode(job.room_key);
     let existing_file = job.existing_file.clone();
+    let personal = job.personal;
     let (password_key, store) = tokio::task::spawn_blocking(move || -> Result<([u8; 32], LocalStore)> {
         let password_key = derive_password_key(&password, &room_id, PASSWORD_ITERATIONS);
         let data = match existing_file {
@@ -220,6 +223,7 @@ async fn prepare_owner_inner(
                 data.owner_id = owner_id.clone();
                 data.nickname = nickname.clone();
                 data.room_key = room_key_hex;
+                data.personal = data.personal || personal;
                 data.known_names.insert(owner_id, nickname);
                 data
             }
@@ -242,6 +246,8 @@ async fn prepare_owner_inner(
                 nickname_owners: BTreeMap::new(),
                 avatars: BTreeMap::new(),
                 bios: BTreeMap::new(),
+                pinned_ids: Vec::new(),
+                personal,
             },
         };
         // Persisting happens in the director only once the prepared room is
@@ -276,6 +282,10 @@ pub struct GuestJob {
     pub previous_file: Option<StoredFile>,
     /// Persistent device identity used to protect the guest's nickname.
     pub member_key: String,
+    /// Personal chat marker (from the UI password prefix / saved room).
+    pub personal: bool,
+    /// Returning personal-chat member: skip JoinRequest and resume directly.
+    pub resume: bool,
 }
 
 pub async fn run_prepare_guest(job: GuestJob, tx: mpsc::UnboundedSender<Message>) {
@@ -313,21 +323,29 @@ async fn prepare_guest_inner(
     let nickname = job.nickname.clone();
     let previous_file = job.previous_file.clone();
     let member_key = job.member_key.clone();
+    let personal = job.personal;
+    let resume = job.resume;
     let (password_key, keys, store) =
         tokio::task::spawn_blocking(move || -> Result<([u8; 32], KeyPair, LocalStore)> {
             let password_key = derive_password_key(&password, &room_id, PASSWORD_ITERATIONS);
             let keys = KeyPair::generate();
             // Skeleton only: not written to disk until an approver admits the
-            // join and sends Welcome/History with the room key.
+            // join and sends Welcome/History with the room key (or, for a
+            // resumed personal chat, until the director adopts the store).
             let data = match previous_file {
                 Some(mut previous) => {
                     previous.mark_own(&previous.member_id.clone());
+                    let kept_member_id = if resume {
+                        previous.member_id.clone()
+                    } else {
+                        String::new()
+                    };
                     StoredFile {
                         version: 1,
                         room_id,
                         link: link_text,
                         role: Role::Guest,
-                        member_id: String::new(),
+                        member_id: kept_member_id,
                         nickname,
                         owner_id: previous.owner_id,
                         room_key: previous.room_key,
@@ -341,6 +359,8 @@ async fn prepare_guest_inner(
                         nickname_owners: previous.nickname_owners,
                         avatars: previous.avatars,
                         bios: previous.bios,
+                        pinned_ids: previous.pinned_ids,
+                        personal: previous.personal || personal,
                     }
                 }
                 None => StoredFile {
@@ -362,6 +382,8 @@ async fn prepare_guest_inner(
                     nickname_owners: BTreeMap::new(),
                     avatars: BTreeMap::new(),
                     bios: BTreeMap::new(),
+                    pinned_ids: Vec::new(),
+                    personal,
                 },
             };
             let store = LocalStore::create(&password, data);
@@ -389,18 +411,26 @@ async fn prepare_guest_inner(
         .context("не удалось выделить TURN-релей для подключения к комнате")?;
     let relay_addr = allocation.local_addr();
 
-    let payload = SignalPayload::JoinRequest {
-        v: PROTOCOL_VERSION,
-        instance_id: job.instance_id.clone(),
-        nickname: job.nickname.clone(),
-        pubkey: hex::encode(keys.public_key()),
-        relay_addr: relay_addr.to_string(),
-        sent_at_ms: unix_ms(),
-        member_key: job.member_key.clone(),
+    let request_blob = if job.resume {
+        // Personal-chat resume: the stored room key and identity are already
+        // valid, so no approval is requested. The director marks the session
+        // Connected and connects directly to known members via mesh signaling.
+        String::new()
+    } else {
+        let payload = SignalPayload::JoinRequest {
+            v: PROTOCOL_VERSION,
+            instance_id: job.instance_id.clone(),
+            nickname: job.nickname.clone(),
+            pubkey: hex::encode(keys.public_key()),
+            relay_addr: relay_addr.to_string(),
+            sent_at_ms: unix_ms(),
+            member_key: job.member_key.clone(),
+        };
+        let json = serde_json::to_vec(&payload)?;
+        let request_blob = seal_signal(&password_key, &link.room_id, &json)?;
+        signal.send_custom_data(request_blob.clone())?;
+        request_blob
     };
-    let json = serde_json::to_vec(&payload)?;
-    let request_blob = seal_signal(&password_key, &link.room_id, &json)?;
-    signal.send_custom_data(request_blob.clone())?;
 
     Ok(GuestPrepared {
         call,
@@ -414,6 +444,8 @@ async fn prepare_guest_inner(
         relay_addr,
         request_blob,
         store,
+        resume: job.resume,
+        personal: job.personal,
     })
 }
 
