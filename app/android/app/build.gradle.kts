@@ -1,6 +1,5 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
@@ -15,10 +14,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
-    }
-
     defaultConfig {
         applicationId = "ru.volna.volna"
         // flutter_secure_storage and the Rust core need API 24+.
@@ -30,7 +25,7 @@ android {
 
     buildTypes {
         release {
-            // Release APK is signed with the debug key so it can be installed
+            // APK is signed with the debug key so it can be installed
             // directly (sideloading), just like the unsigned iOS IPA.
             signingConfig = signingConfigs.getByName("debug")
         }
