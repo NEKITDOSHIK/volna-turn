@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import UserNotifications
 import WebKit
 
 @main
@@ -15,6 +16,88 @@ import WebKit
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VolnaVkAuth") {
       VolnaVkAuth.register(with: registrar)
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VolnaBackground") {
+      VolnaBackground.register(with: registrar)
+    }
+  }
+}
+
+/// Фоновая работа и локальные уведомления на iOS.
+/// iOS не разрешает держать сетевой сокет в фоне бесконечно без push-сервера,
+/// поэтому запрашиваем разрешение на уведомления, даём приложению короткое
+/// окно дожития после сворачивания и показываем локальные уведомления.
+final class VolnaBackground: NSObject, FlutterPlugin {
+  private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "ru.volna/background",
+      binaryMessenger: registrar.messenger()
+    )
+    let instance = VolnaBackground()
+    registrar.addMethodCallDelegate(instance, channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "requestNotificationPermission":
+      UNUserNotificationCenter.current().requestAuthorization(
+        options: [.alert, .badge, .sound]
+      ) { granted, _ in
+        DispatchQueue.main.async { result(granted) }
+      }
+    case "isNotificationPermissionGranted":
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let granted = settings.authorizationStatus == .authorized ||
+          settings.authorizationStatus == .provisional
+        DispatchQueue.main.async { result(granted) }
+      }
+    case "startBackground":
+      DispatchQueue.main.async {
+        if self.backgroundTask == .invalid {
+          self.backgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "VolnaChat"
+          ) { [weak self] in
+            self?.endBackgroundTask()
+          }
+        }
+        // Постоянная фоновая работа на iOS без push-сервера невозможна.
+        result(false)
+      }
+    case "stopBackground":
+      DispatchQueue.main.async {
+        self.endBackgroundTask()
+        result(nil)
+      }
+    case "showNotification":
+      guard let args = call.arguments as? [String: Any] else {
+        result(false)
+        return
+      }
+      let title = args["title"] as? String ?? "Волна"
+      let body = args["body"] as? String ?? ""
+      let content = UNMutableNotificationContent()
+      content.title = title
+      content.body = body
+      content.sound = .default
+      let request = UNNotificationRequest(
+        identifier: "volna-\(UUID().uuidString)",
+        content: content,
+        trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
+      )
+      UNUserNotificationCenter.current().add(request) { error in
+        DispatchQueue.main.async { result(error == nil) }
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func endBackgroundTask() {
+    if backgroundTask != .invalid {
+      UIApplication.shared.endBackgroundTask(backgroundTask)
+      backgroundTask = .invalid
     }
   }
 }

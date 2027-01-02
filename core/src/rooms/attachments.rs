@@ -245,8 +245,23 @@ pub fn accept_chunk(
         states.insert(meta.id.clone(), AttachmentState::new(meta.clone()));
     }
     let raw = decode_b64(&chunk.data)?;
-    write_chunk(room_id, &meta, chunk.chunk_index, &raw)?;
     let state = states.get_mut(&meta.id).expect("attachment state inserted");
+    if state.local_ready {
+        // The sender already wrote the complete plaintext file before the
+        // upload started; only validate the chunk length instead of rewriting
+        // the same bytes to disk again.
+        let offset = chunk.chunk_index as usize * CHUNK_RAW_BYTES;
+        let expected = if chunk.chunk_index + 1 == meta.chunk_count {
+            (meta.size as usize).saturating_sub(offset)
+        } else {
+            CHUNK_RAW_BYTES
+        };
+        if raw.len() != expected {
+            bail!("некорректный размер части вложения");
+        }
+    } else {
+        write_chunk(room_id, &meta, chunk.chunk_index, &raw)?;
+    }
     state.received.insert(chunk.chunk_index);
     let complete_now = !state.complete && state.received.len() as u32 >= state.meta.chunk_count;
     if complete_now {

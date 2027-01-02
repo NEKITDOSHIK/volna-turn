@@ -78,6 +78,9 @@ pub enum Event {
         upload_id: String,
         chunk: super::protocol::AttachmentChunk,
         sent_at_ms: u64,
+        /// Completed by the director once the chunk is sealed and handed to
+        /// the links; the upload task uses it for backpressure.
+        ack: oneshot::Sender<()>,
     },
     /// Owner preparation finished (VK call joined, signaling connected,
     /// local store persisted).

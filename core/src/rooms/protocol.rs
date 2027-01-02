@@ -98,6 +98,9 @@ pub enum LinkMessage {
         banned_keys: Vec<String>,
         #[serde(default)]
         nickname_owners: BTreeMap<String, String>,
+        /// Member id -> compressed avatar JPEG (base64).
+        #[serde(default)]
+        avatars: BTreeMap<String, String>,
     },
     History {
         v: u8,
@@ -118,6 +121,8 @@ pub enum LinkMessage {
         banned_keys: Vec<String>,
         #[serde(default)]
         nickname_owners: BTreeMap<String, String>,
+        #[serde(default)]
+        avatars: BTreeMap<String, String>,
     },
     Chat {
         v: u8,
@@ -139,11 +144,30 @@ pub enum LinkMessage {
         v: u8,
         reason: String,
     },
+    /// A peer is typing or stopped typing.
+    Typing {
+        v: u8,
+        typing: bool,
+    },
+    /// Delivery/read receipt for messages sent by the link peer.
+    Receipt {
+        v: u8,
+        ids: Vec<String>,
+        read: bool,
+    },
     /// A peer leaves the room (the room itself keeps working).
     Bye {
         v: u8,
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatReply {
+    pub sender_id: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +194,9 @@ pub struct ChatPayload {
     /// Message ids deleted for everyone by this control frame.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_ids: Vec<String>,
+    /// Quoted message when this text is a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ChatReply>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

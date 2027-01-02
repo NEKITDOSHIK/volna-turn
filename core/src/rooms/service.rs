@@ -23,8 +23,8 @@ use super::attachments::{
 use super::crypto::{decode_b64, encode_b64, seal_signal, KeyPair};
 use super::events::{Command, Event, Message};
 use super::protocol::{
-    AttachmentChunk, AttachmentMeta, ChatPayload, LinkMessage, RosterEntry, SignalPayload,
-    normalize_nickname, validate_password, validate_text, PROTOCOL_VERSION,
+    AttachmentChunk, AttachmentMeta, ChatPayload, ChatReply, LinkMessage, RosterEntry,
+    SignalPayload, normalize_nickname, validate_password, validate_text, PROTOCOL_VERSION,
 };
 use super::room::{parse_room_link, unix_ms, RoomLink, MAX_MEMBERS};
 use super::signaling::SignalHandle;
@@ -69,6 +69,8 @@ pub struct UiSnapshot {
     pub can_approve: bool,
     /// True when the room has no owner (the original owner has left).
     pub ownerless: bool,
+    /// Nicknames of peers currently typing.
+    pub typing: Vec<String>,
     pub pending: Vec<UiPending>,
     pub messages: Vec<UiMessage>,
     pub status: Option<String>,
@@ -82,6 +84,8 @@ pub struct UiMember {
     pub is_owner: bool,
     pub is_admin: bool,
     pub online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -101,9 +105,21 @@ pub struct UiMessage {
     pub mine: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<UiAttachment>,
-    /// Outgoing delivery state: sending | sent | cancelled | failed.
+    /// Quoted message for replies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<UiReply>,
+    /// Outgoing delivery state: sending | sent | delivered | read | cancelled | failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct UiReply {
+    pub sender_id: String,
+    pub nickname: String,
+    pub preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -215,12 +231,26 @@ pub(super) struct ActiveSession {
     pub(super) guest_net: Option<GuestPendingNet>,
     /// Guest: member id of the member who admitted us (our first direct link).
     pub(super) approver_id: String,
+    /// Guest: whether the initial link to the approver has been established.
+    pub(super) approver_connected: bool,
     /// Direct reliable links to every connected peer, keyed by member id.
     pub(super) peer_links: HashMap<String, PeerLinkState>,
     /// Outgoing mesh links we are currently allocating/offering.
     pub(super) peer_offers: HashMap<String, PeerOffer>,
+    /// Outgoing mesh links whose PeerReady arrived and whose link is starting.
+    pub(super) peer_connecting: HashSet<String>,
     /// Incoming mesh links being set up by existing members.
     pub(super) peer_accepting: HashMap<String, PeerAccepting>,
+    /// Reply target selected in the composer (message id).
+    pub(super) reply_draft: Option<String>,
+    /// Peers currently typing: peer id -> typing expires at.
+    pub(super) typing: HashMap<String, Instant>,
+    /// Incoming message ids for which a read receipt was already sent.
+    pub(super) read_sent: HashSet<String>,
+    /// Member id -> compressed avatar JPEG (base64).
+    pub(super) avatars: BTreeMap<String, String>,
+    /// Mesh reconnect backoff: peer id -> (next attempt, current delay secs).
+    pub(super) peer_retry: HashMap<String, (Instant, u64)>,
     pub(super) members: Vec<RosterEntry>,
     pub(super) known_names: BTreeMap<String, String>,
     pub(super) pending: Vec<PendingRequest>,
@@ -275,9 +305,16 @@ impl ActiveSession {
             turn: None,
             guest_net: None,
             approver_id: String::new(),
+            approver_connected: false,
             peer_links: HashMap::new(),
             peer_offers: HashMap::new(),
+            peer_connecting: HashSet::new(),
             peer_accepting: HashMap::new(),
+            reply_draft: None,
+            typing: HashMap::new(),
+            read_sent: HashSet::new(),
+            avatars: BTreeMap::new(),
+            peer_retry: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
             pending: Vec::new(),
@@ -324,9 +361,16 @@ impl ActiveSession {
             turn: None,
             guest_net: None,
             approver_id: String::new(),
+            approver_connected: false,
             peer_links: HashMap::new(),
             peer_offers: HashMap::new(),
+            peer_connecting: HashSet::new(),
             peer_accepting: HashMap::new(),
+            reply_draft: None,
+            typing: HashMap::new(),
+            read_sent: HashSet::new(),
+            avatars: BTreeMap::new(),
+            peer_retry: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
             pending: Vec::new(),
@@ -648,7 +692,26 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
             nickname: entry.nickname.clone(),
             is_owner: entry.is_owner,
             is_admin: session.admins.contains(&entry.id),
-            online: true,
+            online: entry.id == session.member_id
+                || session.peer_links.contains_key(&entry.id),
+            avatar: session
+                .avatars
+                .get(&entry.id)
+                .filter(|avatar| !avatar.trim().is_empty())
+                .cloned(),
+        })
+        .collect();
+    let now = Instant::now();
+    let typing = session
+        .typing
+        .iter()
+        .filter(|(peer_id, until)| **until > now && session.peer_links.contains_key(*peer_id))
+        .map(|(peer_id, _)| {
+            session
+                .known_names
+                .get(peer_id)
+                .cloned()
+                .unwrap_or_else(|| peer_id.clone())
         })
         .collect();
     let can_approve = session.is_approver();
@@ -683,6 +746,7 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
         max_members: MAX_MEMBERS,
         can_approve,
         ownerless,
+        typing,
         pending,
         messages: session.messages.clone(),
         status: session.status.clone(),
@@ -708,7 +772,10 @@ pub(super) fn fail_session(session: &mut ActiveSession, reason: String) {
     session.status = None;
     session.guest_net = None;
     session.peer_offers.clear();
+    session.peer_connecting.clear();
     session.peer_accepting.clear();
+    session.typing.clear();
+    session.reply_draft = None;
     for (_, state) in session.peer_links.drain() {
         state.link.shutdown();
     }
@@ -814,6 +881,7 @@ pub(super) fn seal_chat_frame(
     sequence: u64,
     text: &str,
     room_key: &[u8; 32],
+    reply: Option<ChatReply>,
 ) -> Result<(String, u64)> {
     let sent_at_ms = unix_ms();
     let payload = ChatPayload {
@@ -822,10 +890,47 @@ pub(super) fn seal_chat_frame(
         attachment: None,
         attachment_cancel: None,
         deleted_ids: Vec::new(),
+        reply,
     };
     let json = serde_json::to_vec(&payload)?;
     let frame = crate::rooms::frames::seal(room_id, sender_id, sequence, &json, room_key)?;
     Ok((encode_b64(&frame), sent_at_ms))
+}
+
+pub(super) fn attachment_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "image" => "Фото",
+        "video" => "Видео",
+        "voice" => "Голосовое сообщение",
+        _ => "Файл",
+    }
+}
+
+pub(super) fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let mut out: String = cleaned.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+pub(super) fn ui_reply(
+    reply: Option<ChatReply>,
+    known_names: &BTreeMap<String, String>,
+) -> Option<UiReply> {
+    let reply = reply?;
+    let nickname = known_names
+        .get(&reply.sender_id)
+        .cloned()
+        .unwrap_or_else(|| reply.sender_id.clone());
+    Some(UiReply {
+        sender_id: reply.sender_id,
+        nickname,
+        preview: reply.preview,
+        kind: reply.kind,
+    })
 }
 
 /// Decoded plaintext of one `MGS1` chat frame.
@@ -837,6 +942,7 @@ pub(super) struct DecodedChat {
     pub attachment: Option<AttachmentChunk>,
     pub attachment_cancel: Option<String>,
     pub deleted_ids: Vec<String>,
+    pub reply: Option<ChatReply>,
 }
 
 /// Open and validate a base64 `MGS1` frame.
@@ -859,6 +965,7 @@ pub(super) fn decode_chat_frame(
             attachment: payload.attachment,
             attachment_cancel: payload.attachment_cancel,
             deleted_ids: payload.deleted_ids,
+            reply: payload.reply,
         }),
         Err(_) => Ok(DecodedChat {
             sender_id: sender,
@@ -868,6 +975,7 @@ pub(super) fn decode_chat_frame(
             attachment: None,
             attachment_cancel: None,
             deleted_ids: Vec::new(),
+            reply: None,
         }),
     }
 }
@@ -1050,6 +1158,7 @@ pub(super) fn ingest_decoded_frame(
                         sent_at_ms: decoded.sent_at_ms,
                         mine,
                         attachment: Some(ui),
+                        reply: None,
                         status: mine.then(|| "sent".to_owned()),
                     });
                 }
@@ -1079,6 +1188,7 @@ pub(super) fn ingest_decoded_frame(
             .get(&decoded.sender_id)
             .cloned()
             .unwrap_or_else(|| decoded.sender_id.clone());
+        let reply = ui_reply(decoded.reply, &session.known_names);
         session.push_message(UiMessage {
             id: format!("{}:{}", decoded.sender_id, decoded.sequence),
             sender_id: decoded.sender_id,
@@ -1087,6 +1197,7 @@ pub(super) fn ingest_decoded_frame(
             sent_at_ms: decoded.sent_at_ms,
             mine,
             attachment: None,
+            reply,
             status: mine.then(|| "sent".to_owned()),
         });
         IngestOutcome::Text
@@ -1165,6 +1276,7 @@ pub(super) fn rebuild_messages_from_history(
                     sent_at_ms: decoded.sent_at_ms,
                     mine,
                     attachment: Some(ui),
+                    reply: None,
                     status: None,
                 });
             }
@@ -1174,6 +1286,7 @@ pub(super) fn rebuild_messages_from_history(
                 .get(&decoded.sender_id)
                 .cloned()
                 .unwrap_or_else(|| decoded.sender_id.clone());
+            let reply = ui_reply(decoded.reply, &data.known_names);
             messages.push(UiMessage {
                 id: format!("{}:{}", decoded.sender_id, decoded.sequence),
                 sender_id: decoded.sender_id,
@@ -1182,6 +1295,7 @@ pub(super) fn rebuild_messages_from_history(
                 sent_at_ms: decoded.sent_at_ms,
                 mine,
                 attachment: None,
+                reply,
                 status: None,
             });
         }

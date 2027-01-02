@@ -25,6 +25,9 @@ const PENDING_TTL_MS: u64 = 60_000;
 const PEER_RESEND_INTERVAL: Duration = Duration::from_secs(2);
 /// Give up allocating/connecting a direct mesh link after this long.
 const PEER_OFFER_TIMEOUT: Duration = Duration::from_secs(45);
+/// How many queued (not yet in flight) bytes per link an upload may pile up.
+/// Keeps the link saturated without unbounded memory or long cancel delays.
+const UPLOAD_LINK_SOFT_LIMIT: usize = 192 * 1024;
 
 enum LinkOutcome {
     Continue,
@@ -288,6 +291,7 @@ impl Director {
                 banned_keys: Vec::new(),
                 member_key: String::new(),
                 nickname_owners: BTreeMap::new(),
+                avatars: BTreeMap::new(),
             });
             if file.member_key.trim().is_empty() && !identity_key.trim().is_empty() {
                 file.member_key = identity_key;
@@ -422,6 +426,11 @@ impl Director {
             return Err("Комната ещё не подключена".to_owned());
         }
         let text = validate_text(text).map_err(err_text)?;
+        let reply = session
+            .reply_draft
+            .take()
+            .and_then(|message_id| reply_from_message(session, &message_id));
+        let reply_ui = ui_reply(reply.clone(), &session.known_names);
         let sequence = session.next_seq;
         let (frame, sent_at_ms) = seal_chat_frame(
             &session.room_link.room_id,
@@ -429,6 +438,7 @@ impl Director {
             sequence,
             &text,
             &session.room_key,
+            reply,
         )
         .map_err(err_text)?;
 
@@ -446,6 +456,7 @@ impl Director {
             sent_at_ms,
             mine: true,
             attachment: None,
+            reply: reply_ui,
             status: Some("sent".to_owned()),
         });
         persist_session_store(session);
@@ -471,7 +482,7 @@ impl Director {
                 .map_err(err_text)?
         };
         let sent_at_ms = unix_ms();
-        let (generation, upload_id, total_chunks) = {
+        let (generation, upload_id, links) = {
             let Some(session) = self.session.as_mut() else {
                 return Err("Нет активной комнаты".to_owned());
             };
@@ -499,9 +510,15 @@ impl Director {
                 sent_at_ms,
                 mine: true,
                 attachment: Some(ui),
+                reply: None,
                 status: Some("sending".to_owned()),
             });
-            (session.generation, meta.id.clone(), meta.chunk_count)
+            let links: Vec<LinkHandle> = session
+                .peer_links
+                .values()
+                .map(|state| state.link.clone())
+                .collect();
+            (session.generation, meta.id.clone(), links)
         };
         let tx = self.tx.clone();
         let task_meta = meta.clone();
@@ -509,6 +526,23 @@ impl Director {
         let handle = tokio::spawn(async move {
             let mut index = 0u32;
             for raw in data.chunks(CHUNK_RAW_BYTES) {
+                // Wait until the links have drained enough of the previous
+                // chunk. The old fixed 18 ms sleep capped uploads at ~2.4 MB/s;
+                // this adaptive pacing lets fast links run at full window speed
+                // while keeping slow links bounded and cancellation responsive.
+                if index > 0 {
+                    loop {
+                        let backlog = links
+                            .iter()
+                            .map(LinkHandle::backlog_bytes)
+                            .max()
+                            .unwrap_or(0);
+                        if backlog <= UPLOAD_LINK_SOFT_LIMIT {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+                    }
+                }
                 let chunk = AttachmentChunk {
                     id: task_meta.id.clone(),
                     kind: task_meta.kind.clone(),
@@ -520,22 +554,22 @@ impl Director {
                     duration_ms: task_meta.duration_ms,
                     data: encode_b64(raw),
                 };
+                let (ack_tx, ack_rx) = oneshot::channel();
                 if tx
                     .send(Message::Event(Event::UploadChunk {
                         generation,
                         upload_id: task_upload_id.clone(),
                         chunk,
                         sent_at_ms,
+                        ack: ack_tx,
                     }))
                     .is_err()
                 {
                     return;
                 }
                 index += 1;
-                if index < total_chunks {
-                    // Gentle pacing keeps the link buffers bounded and gives
-                    // the user a real progress/cancel window for large files.
-                    tokio::time::sleep(Duration::from_millis(18)).await;
+                if ack_rx.await.is_err() {
+                    return;
                 }
             }
         });
@@ -549,6 +583,7 @@ impl Director {
         upload_id: String,
         chunk: AttachmentChunk,
         sent_at_ms: u64,
+        ack: oneshot::Sender<()>,
     ) {
         let valid = self.uploads.contains_key(&upload_id)
             && self.session.as_ref().is_some_and(|session| {
@@ -578,6 +613,7 @@ impl Director {
             attachment: Some(chunk.clone()),
             attachment_cancel: None,
             deleted_ids: Vec::new(),
+            reply: None,
         };
         let Ok(json) = serde_json::to_vec(&payload) else {
             return;
@@ -597,6 +633,7 @@ impl Director {
             attachment: Some(chunk),
             attachment_cancel: None,
             deleted_ids: Vec::new(),
+            reply: None,
         };
         let outcome = ingest_decoded_frame(session, &frame_b64, decoded, true);
         if !outcome.accepted() {
@@ -627,11 +664,17 @@ impl Director {
                         .attachment
                         .as_ref()
                         .is_some_and(|attachment| attachment.id == upload_id)
-                }) {
+                }) && !matches!(
+                    message.status.as_deref(),
+                    Some("delivered") | Some("read")
+                ) {
                     message.status = Some("sent".to_owned());
                 }
                 persist_session_store(session);
             }
+        } else {
+            // Release the upload task so it can queue the next chunk.
+            let _ = ack.send(());
         }
     }
 
@@ -664,6 +707,7 @@ impl Director {
             attachment: None,
             attachment_cancel: Some(upload_id.to_owned()),
             deleted_ids: Vec::new(),
+            reply: None,
         };
         let json = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let frame = crate::rooms::frames::seal(&room_id, &sender_id, sequence, &json, &room_key)
@@ -678,6 +722,7 @@ impl Director {
             attachment: None,
             attachment_cancel: Some(upload_id.to_owned()),
             deleted_ids: Vec::new(),
+            reply: None,
         };
         let outcome = ingest_decoded_frame(session, &frame_b64, decoded, true);
         if outcome.accepted() {
@@ -730,6 +775,129 @@ impl Director {
                 persist_session_store(session);
                 Ok(())
             }
+            "reply" => {
+                let Some(session) = self.session.as_mut() else {
+                    return Err("Нет активной комнаты".to_owned());
+                };
+                if session.phase != Phase::Connected {
+                    return Err("Комната ещё не подключена".to_owned());
+                }
+                session.reply_draft = if target.trim().is_empty() {
+                    None
+                } else {
+                    Some(target.trim().to_owned())
+                };
+                Ok(())
+            }
+            "typing" => {
+                let Some(session) = self.session.as_mut() else {
+                    return Ok(());
+                };
+                if session.phase != Phase::Connected {
+                    return Ok(());
+                }
+                let message = LinkMessage::Typing {
+                    v: PROTOCOL_VERSION,
+                    typing: flag,
+                };
+                for state in session.peer_links.values() {
+                    let _ = send_link_message(&state.link, &message);
+                }
+                Ok(())
+            }
+            "mark_read" => {
+                let Some(session) = self.session.as_mut() else {
+                    return Ok(());
+                };
+                if session.phase == Phase::Connected {
+                    send_read_receipts(session);
+                }
+                Ok(())
+            }
+            "profile" => {
+                let Some(session) = self.session.as_mut() else {
+                    return Ok(());
+                };
+                if session.phase != Phase::Connected {
+                    return Ok(());
+                }
+                let value: serde_json::Value = serde_json::from_str(target)
+                    .map_err(|_| "Некорректные данные профиля".to_owned())?;
+                let mut changed = false;
+                if let Some(raw_nickname) = value.get("nickname").and_then(|v| v.as_str()) {
+                    let raw_nickname = raw_nickname.trim();
+                    if !raw_nickname.is_empty() && raw_nickname != session.nickname {
+                        let nickname = normalize_nickname(raw_nickname).map_err(err_text)?;
+                        let wanted = normalized_nickname(&nickname);
+                        let own_key = session
+                            .store
+                            .as_ref()
+                            .map(|store| {
+                                if store.data.member_key.trim().is_empty() {
+                                    store.data.member_id.clone()
+                                } else {
+                                    store.data.member_key.clone()
+                                }
+                            })
+                            .filter(|key| !key.is_empty())
+                            .unwrap_or_else(|| session.member_id.clone());
+                        if let Some(owner_key) = session.nickname_owners.get(&wanted)
+                            && owner_key != &own_key
+                        {
+                            return Err("Этот ник уже занят в комнате".to_owned());
+                        }
+                        if session
+                            .members
+                            .iter()
+                            .any(|entry| {
+                                entry.id != session.member_id
+                                    && normalized_nickname(&entry.nickname) == wanted
+                            })
+                        {
+                            return Err("Этот ник уже занят в комнате".to_owned());
+                        }
+                        session.nickname = nickname.clone();
+                        session
+                            .known_names
+                            .insert(session.member_id.clone(), nickname.clone());
+                        if let Some(entry) = session
+                            .members
+                            .iter_mut()
+                            .find(|entry| entry.id == session.member_id)
+                        {
+                            entry.nickname = nickname;
+                        }
+                        session.nickname_owners.insert(wanted, own_key);
+                        changed = true;
+                    }
+                }
+                if let Some(raw_avatar) = value.get("avatar").and_then(|v| v.as_str()) {
+                    let trimmed = raw_avatar.trim();
+                    if trimmed.is_empty() {
+                        if session.avatars.remove(&session.member_id).is_some() {
+                            changed = true;
+                        }
+                    } else if trimmed.len() > 128 * 1024 {
+                        return Err("Аватар слишком большой".to_owned());
+                    } else {
+                        session
+                            .avatars
+                            .insert(session.member_id.clone(), trimmed.to_owned());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Some(store) = session.store.as_mut() {
+                        store.data.nickname = session.nickname.clone();
+                        store.data.known_names = session.known_names.clone();
+                        store.data.nickname_owners = session.nickname_owners.clone();
+                        store.data.avatars = session.avatars.clone();
+                    }
+                    broadcast_room_state(session, None);
+                    persist_session_store(session);
+                }
+                Ok(())
+            }
             "delete_message" => self.delete_message(target),
             "delete_room" => self.delete_room(),
             "transfer_owner" => self.transfer_owner(target),
@@ -765,6 +933,7 @@ impl Director {
             attachment: None,
             attachment_cancel: None,
             deleted_ids: vec![message_id.to_owned()],
+            reply: None,
         };
         let json = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let frame = crate::rooms::frames::seal(&room_id, &sender_id, sequence, &json, &room_key)
@@ -779,6 +948,7 @@ impl Director {
             attachment: None,
             attachment_cancel: None,
             deleted_ids: vec![message_id.to_owned()],
+            reply: None,
         };
         let outcome = ingest_decoded_frame(session, &frame_b64, decoded, true);
         if outcome.accepted() {
@@ -941,6 +1111,7 @@ impl Director {
     // -----------------------------------------------------------------------
 
     pub(super) fn on_tick(&mut self) {
+        let tx = self.tx.clone();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -975,8 +1146,13 @@ impl Director {
         } else if !session.pending.is_empty() {
             session.pending.clear();
         }
+        let typing_before = session.typing.len();
+        let now_instant = Instant::now();
+        session.typing.retain(|_, until| *until > now_instant);
+        let typing_changed = session.typing.len() != typing_before;
         resend_peer_offers(session);
-        if session.pending.len() != before {
+        ensure_mesh_links(session, &tx);
+        if session.pending.len() != before || typing_changed {
             let _ = session;
             self.publish_ui();
         }
@@ -993,7 +1169,8 @@ impl Director {
                 upload_id,
                 chunk,
                 sent_at_ms,
-            } => self.on_upload_chunk(generation, upload_id, chunk, sent_at_ms),
+                ack,
+            } => self.on_upload_chunk(generation, upload_id, chunk, sent_at_ms, ack),
             Event::OwnerPrepared { generation, result } => {
                 self.on_owner_prepared(generation, result)
             }
@@ -1120,6 +1297,11 @@ impl Director {
                     .as_ref()
                     .map(|store| store.data.nickname_owners.clone())
                     .unwrap_or_default();
+                session.avatars = session
+                    .store
+                    .as_ref()
+                    .map(|store| store.data.avatars.clone())
+                    .unwrap_or_default();
                 session.nickname_owners.insert(
                     session.nickname.trim().to_lowercase(),
                     session.member_id.clone(),
@@ -1224,6 +1406,9 @@ impl Director {
                 let was_connecting = session.phase == Phase::Connecting;
                 let peer_id = connected.peer_id;
                 let is_approver = peer_id == session.approver_id;
+                if is_approver {
+                    session.approver_connected = true;
+                }
                 let instance_id = if is_approver {
                     session.owner_instance_id.clone()
                 } else {
@@ -1322,6 +1507,7 @@ impl Director {
             banned: session.banned.clone(),
             banned_keys: session.banned_keys.clone(),
             nickname_owners: session.nickname_owners.clone(),
+            avatars: session.avatars.clone(),
         };
         let history = session
             .store
@@ -1676,6 +1862,7 @@ impl Director {
         let Some(allocation) = offer.allocation else {
             return;
         };
+        session.peer_connecting.insert(from_id.clone());
         if !session.members.iter().any(|entry| entry.id == from_id) {
             session.members.push(RosterEntry {
                 id: from_id.clone(),
@@ -1746,9 +1933,10 @@ impl Director {
         }
         match result {
             Ok(connected) => {
-                if session.peer_links.contains_key(&peer_id) {
-                    connected.link.shutdown();
-                    return;
+                session.peer_connecting.remove(&peer_id);
+                session.peer_retry.remove(&peer_id);
+                if let Some(old) = session.peer_links.remove(&peer_id) {
+                    old.link.shutdown();
                 }
                 let member_key = session
                     .nickname_owners
@@ -1766,7 +1954,7 @@ impl Director {
                     });
                 }
                 session.peer_links.insert(
-                    peer_id,
+                    peer_id.clone(),
                     PeerLinkState {
                         instance_id,
                         member_key,
@@ -1780,6 +1968,7 @@ impl Director {
                 persist_session_store(session);
             }
             Err(reason) => {
+                session.peer_connecting.remove(&peer_id);
                 crate::log_error!("[chat] не удалось установить связь с {peer_id}: {reason}");
                 session.status =
                     Some("Не удалось установить прямую связь с участником".to_owned());
@@ -1831,11 +2020,22 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.peer_links.contains_key(&from_id)
-            || session.peer_accepting.contains_key(&from_id)
+        if session.peer_accepting.contains_key(&from_id)
+            || session.peer_connecting.contains(&from_id)
         {
             return;
         }
+        // Both sides may notice a missing link at the same time. The smaller
+        // member id keeps its outgoing offer as initiator; the larger side
+        // drops its own offer and accepts the incoming PeerJoin. An existing
+        // (possibly half-dead) link is replaced once the new one is ready.
+        if session.peer_offers.contains_key(&from_id) {
+            if session.member_id.as_str() < from_id.as_str() {
+                return;
+            }
+            session.peer_offers.remove(&from_id);
+        }
+        session.peer_retry.remove(&from_id);
         let is_new_member = !session.members.iter().any(|entry| entry.id == from_id);
         if is_new_member {
             if session.members.len() >= MAX_MEMBERS {
@@ -1899,9 +2099,10 @@ impl Director {
             return;
         }
         session.peer_accepting.remove(&peer_id);
-        if session.peer_links.contains_key(&peer_id) {
-            link.shutdown();
-            return;
+        session.peer_connecting.remove(&peer_id);
+        session.peer_retry.remove(&peer_id);
+        if let Some(old) = session.peer_links.remove(&peer_id) {
+            old.link.shutdown();
         }
         let member_key = session
             .nickname_owners
@@ -1952,8 +2153,8 @@ impl Director {
             return;
         }
         match session_on_link_message(session, &link_id, &bytes) {
-            LinkOutcome::Continue => {}
-            LinkOutcome::Joined => start_mesh_joins(session, &tx),
+            LinkOutcome::Continue => ensure_mesh_links(session, &tx),
+            LinkOutcome::Joined => ensure_mesh_links(session, &tx),
             LinkOutcome::End(reason) => {
                 let reason = if reason.trim().is_empty() {
                     "Комната закрыта".to_owned()
@@ -1966,6 +2167,7 @@ impl Director {
     }
 
     fn on_link_closed(&mut self, generation: u64, link_id: String, reason: String) {
+        let tx = self.tx.clone();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -1981,15 +2183,17 @@ impl Director {
         }
         if session.phase == Phase::Connected && session.peer_links.contains_key(&link_id) {
             // A broken direct link is not proof that the participant left the
-            // room: drop only our link and keep the roster unchanged so one
-            // bad connection cannot evict a member from everyone's list.
-            // Graceful exits are announced by Bye/Leave and remove the peer.
+            // room: drop only our link, keep the roster unchanged and start a
+            // fresh PeerJoin/PeerReady reconnect handshake in the background.
             crate::log_error!("[chat] связь с участником {link_id} потеряна: {reason}");
             if let Some(state) = session.peer_links.remove(&link_id) {
                 state.link.shutdown();
             }
             session.peer_offers.remove(&link_id);
             session.peer_accepting.remove(&link_id);
+            session.peer_connecting.remove(&link_id);
+            session.typing.remove(&link_id);
+            ensure_mesh_links(session, &tx);
         }
     }
 
@@ -2255,6 +2459,7 @@ impl Director {
 
         session.member_id = guest_id.clone();
         session.approver_id = owner_id.clone();
+        session.approver_connected = false;
         session.owner_id = owner_id.clone();
         session.owner_nickname = owner_nickname;
         session.owner_instance_id = owner_instance_id;
@@ -2316,6 +2521,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
             banned,
             banned_keys,
             nickname_owners,
+            avatars,
         } => {
             if v != PROTOCOL_VERSION
                 || session.role != Role::Guest
@@ -2336,6 +2542,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
                 banned,
                 banned_keys,
                 nickname_owners,
+                avatars,
             ) {
                 LinkOutcome::Joined
             } else {
@@ -2356,6 +2563,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
             banned,
             banned_keys,
             nickname_owners,
+            avatars,
         } => {
             if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
                 apply_room_state(
@@ -2366,6 +2574,7 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
                     banned,
                     banned_keys,
                     nickname_owners,
+                    avatars,
                 );
             }
             LinkOutcome::Continue
@@ -2389,6 +2598,28 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
         } => {
             if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
                 apply_owner_changed(session, link_id, owner_id, owner_nickname);
+            }
+            LinkOutcome::Continue
+        }
+        LinkMessage::Typing { v, typing } => {
+            if v == PROTOCOL_VERSION
+                && session.phase == Phase::Connected
+                && session.peer_links.contains_key(link_id)
+            {
+                if typing {
+                    session.typing.insert(
+                        link_id.to_owned(),
+                        Instant::now() + Duration::from_secs(4),
+                    );
+                } else {
+                    session.typing.remove(link_id);
+                }
+            }
+            LinkOutcome::Continue
+        }
+        LinkMessage::Receipt { v, ids, read } => {
+            if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
+                apply_receipt(session, &ids, read);
             }
             LinkOutcome::Continue
         }
@@ -2458,10 +2689,111 @@ fn peer_on_chat(session: &mut ActiveSession, link_id: &str, frame: String) {
     if let Some(state) = session.peer_links.get_mut(link_id) {
         state.last_seq = sequence;
     }
+    let receipt_id = if let Some(chunk) = decoded.attachment.as_ref() {
+        chunk.id.clone()
+    } else {
+        format!("{}:{}", decoded.sender_id, decoded.sequence)
+    };
     let outcome = ingest_decoded_frame(session, &frame, decoded, false);
-    if outcome.accepted() && outcome.should_persist() {
-        persist_session_store(session);
+    if outcome.accepted() {
+        if matches!(
+            outcome,
+            IngestOutcome::Text | IngestOutcome::AttachmentCompleted
+        ) && let Some(state) = session.peer_links.get(link_id)
+        {
+            let _ = send_link_message(
+                &state.link,
+                &LinkMessage::Receipt {
+                    v: PROTOCOL_VERSION,
+                    ids: vec![receipt_id],
+                    read: false,
+                },
+            );
+        }
+        if outcome.should_persist() {
+            persist_session_store(session);
+        }
     }
+}
+
+fn apply_receipt(session: &mut ActiveSession, ids: &[String], read: bool) {
+    for id in ids {
+        let Some(message) = session
+            .messages
+            .iter_mut()
+            .find(|message| message.mine && message.id == *id)
+        else {
+            continue;
+        };
+        if matches!(
+            message.status.as_deref(),
+            Some("cancelled") | Some("failed")
+        ) {
+            continue;
+        }
+        if read {
+            message.status = Some("read".to_owned());
+        } else if matches!(message.status.as_deref(), Some("sent") | Some("sending")) {
+            message.status = Some("delivered".to_owned());
+        }
+    }
+}
+
+fn send_read_receipts(session: &mut ActiveSession) {
+    let mut by_sender: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for message in &session.messages {
+        if message.mine || message.id.is_empty() || session.read_sent.contains(&message.id) {
+            continue;
+        }
+        by_sender
+            .entry(message.sender_id.clone())
+            .or_default()
+            .push(message.id.clone());
+    }
+    for (sender, ids) in by_sender {
+        for id in &ids {
+            session.read_sent.insert(id.clone());
+        }
+        if let Some(state) = session.peer_links.get(&sender) {
+            let _ = send_link_message(
+                &state.link,
+                &LinkMessage::Receipt {
+                    v: PROTOCOL_VERSION,
+                    ids,
+                    read: true,
+                },
+            );
+        }
+    }
+}
+
+fn reply_from_message(session: &ActiveSession, message_id: &str) -> Option<ChatReply> {
+    let message = session
+        .messages
+        .iter()
+        .find(|message| message.id == message_id)?;
+    let attachment = message.attachment.as_ref();
+    let text = message.text.trim();
+    if text.is_empty() && attachment.is_none() {
+        return None;
+    }
+    let (preview, kind) = if let Some(attachment) = attachment {
+        if text.is_empty() {
+            (
+                attachment_kind_label(&attachment.kind).to_owned(),
+                Some(attachment.kind.clone()),
+            )
+        } else {
+            (truncate_preview(text, 120), None)
+        }
+    } else {
+        (truncate_preview(text, 120), None)
+    };
+    Some(ChatReply {
+        sender_id: message.sender_id.clone(),
+        preview,
+        kind,
+    })
 }
 
 fn handle_incoming_admin_action(
@@ -2506,6 +2838,8 @@ fn handle_incoming_admin_action(
             }
             session.peer_offers.remove(&member_id);
             session.peer_accepting.remove(&member_id);
+            session.peer_connecting.remove(&member_id);
+            session.typing.remove(&member_id);
             session.members.retain(|entry| entry.id != member_id);
             session.admins.retain(|id| id != &member_id);
             if session.owner_id == member_id {
@@ -2577,6 +2911,7 @@ fn save_room_state(session: &mut ActiveSession) {
         store.data.banned_keys = session.banned_keys.clone();
         store.data.nickname_owners = session.nickname_owners.clone();
         store.data.known_names = session.known_names.clone();
+        store.data.avatars = session.avatars.clone();
     }
 }
 
@@ -2652,6 +2987,7 @@ fn broadcast_room_state(session: &ActiveSession, except: Option<&str>) {
         banned: session.banned.clone(),
         banned_keys: session.banned_keys.clone(),
         nickname_owners: session.nickname_owners.clone(),
+        avatars: session.avatars.clone(),
     };
     for (peer_id, state) in session.peer_links.iter() {
         if except == Some(peer_id.as_str()) {
@@ -2671,6 +3007,7 @@ fn apply_room_state(
     banned: Vec<String>,
     banned_keys: Vec<String>,
     nickname_owners: BTreeMap<String, String>,
+    avatars: BTreeMap<String, String>,
 ) {
     if roster.is_empty() {
         return;
@@ -2716,6 +3053,9 @@ fn apply_room_state(
         if let Some(state) = session.peer_links.remove(&peer_id) {
             state.link.shutdown();
         }
+        session.peer_connecting.remove(&peer_id);
+        session.peer_accepting.remove(&peer_id);
+        session.typing.remove(&peer_id);
     }
     session
         .peer_offers
@@ -2723,6 +3063,9 @@ fn apply_room_state(
     session
         .peer_accepting
         .retain(|id, _| members.iter().any(|entry| &entry.id == id));
+    session
+        .peer_connecting
+        .retain(|id| members.iter().any(|entry| &entry.id == id));
     session.members = members;
     session.admins = admins
         .into_iter()
@@ -2746,6 +3089,14 @@ fn apply_room_state(
     }
     for (nick, key) in nickname_owners {
         session.nickname_owners.entry(nick).or_insert(key);
+    }
+    for (id, avatar) in avatars {
+        if avatar.trim().is_empty() {
+            continue;
+        }
+        if session.members.iter().any(|entry| entry.id == id) {
+            session.avatars.insert(id, avatar);
+        }
     }
     if has_owner {
         let nickname = session
@@ -2773,6 +3124,8 @@ fn remove_peer(session: &mut ActiveSession, peer_id: &str, broadcast: bool) {
         changed = true;
     }
     session.peer_accepting.remove(peer_id);
+    session.peer_connecting.remove(peer_id);
+    session.typing.remove(peer_id);
     let before = session.members.len();
     session.members.retain(|entry| entry.id != peer_id);
     if session.members.len() != before {
@@ -2865,6 +3218,8 @@ fn moderate_remove_member(
     }
     session.peer_offers.remove(target);
     session.peer_accepting.remove(target);
+    session.peer_connecting.remove(target);
+    session.typing.remove(target);
     session.members.retain(|entry| entry.id != target);
     session.admins.retain(|id| id != target);
     save_room_state(session);
@@ -2905,7 +3260,13 @@ fn broadcast_chat_frame(
     Ok(())
 }
 
-fn start_mesh_joins(session: &mut ActiveSession, tx: &mpsc::UnboundedSender<Message>) {
+/// Keep a direct link to every other room member. Called after joins, roster
+/// updates, link failures and on every tick, so a dropped direct channel is
+/// re-established automatically via a fresh `PeerJoin`/`PeerReady` handshake.
+fn ensure_mesh_links(session: &mut ActiveSession, tx: &mpsc::UnboundedSender<Message>) {
+    if session.phase != Phase::Connected {
+        return;
+    }
     let Some(turn) = session.turn.clone() else {
         return;
     };
@@ -2914,9 +3275,15 @@ fn start_mesh_joins(session: &mut ActiveSession, tx: &mpsc::UnboundedSender<Mess
         .iter()
         .filter(|entry| {
             entry.id != session.member_id
-                && entry.id != session.approver_id
+                && !(entry.id == session.approver_id && !session.approver_connected)
                 && !session.peer_links.contains_key(&entry.id)
                 && !session.peer_offers.contains_key(&entry.id)
+                && !session.peer_connecting.contains(&entry.id)
+                && !session.peer_accepting.contains_key(&entry.id)
+                && session
+                    .peer_retry
+                    .get(&entry.id)
+                    .is_none_or(|(at, _)| Instant::now() >= *at)
         })
         .map(|entry| entry.id.clone())
         .collect();
@@ -2999,8 +3366,19 @@ fn resend_peer_offers(session: &mut ActiveSession) {
             });
         }
     }
+    let now = Instant::now();
     for target in expired {
         session.peer_offers.remove(&target);
+        // Exponential backoff for unreachable peers: avoid allocating a new
+        // TURN relay every tick while a friend is offline.
+        let delay = session
+            .peer_retry
+            .get(&target)
+            .map(|(_, delay)| (*delay * 2).min(60))
+            .unwrap_or(5);
+        session
+            .peer_retry
+            .insert(target, (now + Duration::from_secs(delay), delay));
     }
     if let Some(signal) = signal {
         for payload in payloads {
@@ -3090,6 +3468,7 @@ fn guest_on_welcome(
     banned: Vec<String>,
     banned_keys: Vec<String>,
     nickname_owners: BTreeMap<String, String>,
+    avatars: BTreeMap<String, String>,
 ) -> bool {
     if v != PROTOCOL_VERSION || session.role != Role::Guest {
         return false;
@@ -3159,6 +3538,11 @@ fn guest_on_welcome(
     for (nick, key) in nickname_owners {
         session.nickname_owners.entry(nick).or_insert(key);
     }
+    for (id, avatar) in avatars {
+        if !avatar.trim().is_empty() && session.members.iter().any(|entry| entry.id == id) {
+            session.avatars.insert(id, avatar);
+        }
+    }
     let member_key = session
         .store
         .as_ref()
@@ -3179,6 +3563,7 @@ fn guest_on_welcome(
         store.data.banned = session.banned.clone();
         store.data.banned_keys = session.banned_keys.clone();
         store.data.nickname_owners = session.nickname_owners.clone();
+        store.data.avatars = session.avatars.clone();
         store.data.mark_own(&session.member_id.clone());
     }
     session.refresh_peer_keys();
@@ -3461,6 +3846,26 @@ mod tests {
         .unwrap()
     }
 
+    fn expect_receipt(
+        rx: &mut mpsc::UnboundedReceiver<LinkCommand>,
+        expected_id: &str,
+        expected_read: bool,
+    ) {
+        match rx.try_recv() {
+            Ok(LinkCommand::Send(bytes)) => match serde_json::from_slice::<LinkMessage>(&bytes)
+                .unwrap()
+            {
+                LinkMessage::Receipt { v, ids, read } => {
+                    assert_eq!(v, PROTOCOL_VERSION);
+                    assert_eq!(ids, vec![expected_id.to_owned()]);
+                    assert_eq!(read, expected_read);
+                }
+                other => panic!("expected receipt, got {other:?}"),
+            },
+            _ => panic!("expected receipt on the sender link"),
+        }
+    }
+
     #[test]
     fn mesh_delivers_frames_directly_with_sender_and_sequence_checks() {
         let (mut director, _messages) = owner_director();
@@ -3473,7 +3878,8 @@ mod tests {
             rx_b = add_connected_peer(session, "guest-b", "inst-b", "Боря", "");
         }
 
-        let (frame1, _) = seal_chat_frame(&room_id, "guest-a", 1, "привет", &ROOM_KEY).unwrap();
+        let (frame1, _) =
+            seal_chat_frame(&room_id, "guest-a", 1, "привет", &ROOM_KEY, None).unwrap();
         {
             let session = director.session.as_mut().unwrap();
             assert!(matches!(
@@ -3486,9 +3892,9 @@ mod tests {
             assert!(!session.messages[0].mine);
         }
         // Direct mesh delivery: the sender sends to every peer itself, nothing
-        // is relayed through the owner.
+        // is relayed through the owner. The sender gets a delivered receipt.
         assert!(rx_b.try_recv().is_err());
-        assert!(rx_a.try_recv().is_err());
+        expect_receipt(&mut rx_a, "guest-a:1", false);
 
         // Replaying the same frame is ignored (sequence is not increasing).
         {
@@ -3501,7 +3907,8 @@ mod tests {
         }
 
         // A frame claiming another sender on this link is ignored.
-        let (spoofed, _) = seal_chat_frame(&room_id, "guest-b", 2, "spoof", &ROOM_KEY).unwrap();
+        let (spoofed, _) =
+            seal_chat_frame(&room_id, "guest-b", 2, "spoof", &ROOM_KEY, None).unwrap();
         {
             let session = director.session.as_mut().unwrap();
             let _ = session_on_link_message(session, "guest-a", &link_chat_bytes(&spoofed));
@@ -3509,13 +3916,16 @@ mod tests {
         }
 
         // A fresh sequence number from the right sender is accepted.
-        let (frame3, _) = seal_chat_frame(&room_id, "guest-a", 3, "ещё", &ROOM_KEY).unwrap();
+        let (frame3, _) =
+            seal_chat_frame(&room_id, "guest-a", 3, "ещё", &ROOM_KEY, None).unwrap();
         {
             let session = director.session.as_mut().unwrap();
             let _ = session_on_link_message(session, "guest-a", &link_chat_bytes(&frame3));
             assert_eq!(session.messages.len(), 2);
             assert_eq!(session.messages[1].text, "ещё");
         }
+        expect_receipt(&mut rx_a, "guest-a:3", false);
+        assert!(rx_b.try_recv().is_err());
 
         // Sending broadcasts the sealed frame to every connected peer directly.
         director.send_text("всем").unwrap();
@@ -3572,11 +3982,11 @@ mod tests {
                 is_owner: false,
             },
         ];
-        let rx_owner = add_connected_peer(&mut guest, OWNER_ID, "inst-owner", "Владелец", "");
+        let mut rx_owner = add_connected_peer(&mut guest, OWNER_ID, "inst-owner", "Владелец", "");
         director.session = Some(guest);
 
         let (owner_frame, _) =
-            seal_chat_frame(&room_id, OWNER_ID, 1, "здравствуйте", &ROOM_KEY).unwrap();
+            seal_chat_frame(&room_id, OWNER_ID, 1, "здравствуйте", &ROOM_KEY, None).unwrap();
         {
             let session = director.session.as_mut().unwrap();
             assert!(matches!(
@@ -3588,10 +3998,11 @@ mod tests {
             assert_eq!(session.messages[0].nickname, "Владелец");
             assert!(!session.messages[0].mine);
         }
+        expect_receipt(&mut rx_owner, "owner-1:1", false);
 
         // Frames claiming our own sender id are ignored.
         let (own_frame, _) =
-            seal_chat_frame(&room_id, "guest-1", 2, "своё", &ROOM_KEY).unwrap();
+            seal_chat_frame(&room_id, "guest-1", 2, "своё", &ROOM_KEY, None).unwrap();
         {
             let session = director.session.as_mut().unwrap();
             let _ = session_on_link_message(session, OWNER_ID, &link_chat_bytes(&own_frame));
@@ -3600,7 +4011,7 @@ mod tests {
 
         // Frames from another room cannot be decrypted.
         let (foreign_frame, _) =
-            seal_chat_frame(&"f".repeat(32), OWNER_ID, 3, "чужое", &ROOM_KEY).unwrap();
+            seal_chat_frame(&"f".repeat(32), OWNER_ID, 3, "чужое", &ROOM_KEY, None).unwrap();
         {
             let session = director.session.as_mut().unwrap();
             let _ = session_on_link_message(session, OWNER_ID, &link_chat_bytes(&foreign_frame));
@@ -3626,7 +4037,6 @@ mod tests {
             assert!(!session.members.iter().any(|entry| entry.is_owner));
             assert!(!session.peer_links.contains_key(OWNER_ID));
         }
-        let mut rx_owner = rx_owner;
         assert!(matches!(rx_owner.try_recv(), Ok(LinkCommand::Shutdown)));
 
         // An explicit removal by the owner/admin ends the session.
@@ -3726,6 +4136,7 @@ mod tests {
             String::new(),
             Vec::new(),
             Vec::new(),
+            BTreeMap::new(),
             BTreeMap::new(),
         );
         assert_eq!(guest_b.phase, Phase::Connected);
@@ -3851,6 +4262,138 @@ mod tests {
         assert_eq!(guest.role, Role::Owner);
         assert_eq!(guest.owner_id, "guest-a");
         assert!(guest.is_approver());
+    }
+
+    #[test]
+    fn replies_typing_and_receipts_flow_through_mesh() {
+        let (mut director, _messages) = owner_director();
+        let (mut rx_a, room_id);
+        {
+            let session = director.session.as_mut().unwrap();
+            room_id = session.room_link.room_id.clone();
+            rx_a = add_connected_peer(session, "guest-a", "inst-a", "Аня", "");
+        }
+
+        // Incoming message: delivered receipt goes back to the sender, and
+        // mark_read sends a read receipt.
+        let (frame, _) =
+            seal_chat_frame(&room_id, "guest-a", 1, "привет", &ROOM_KEY, None).unwrap();
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, "guest-a", &link_chat_bytes(&frame));
+        }
+        expect_receipt(&mut rx_a, "guest-a:1", false);
+        director
+            .handle_room_action("mark_read", "", false)
+            .unwrap();
+        expect_receipt(&mut rx_a, "guest-a:1", true);
+        // Repeating mark_read does not send the same receipt twice.
+        director
+            .handle_room_action("mark_read", "", false)
+            .unwrap();
+        assert!(rx_a.try_recv().is_err());
+
+        // Typing indicator from the peer appears in the snapshot.
+        let typing = serde_json::to_vec(&LinkMessage::Typing {
+            v: PROTOCOL_VERSION,
+            typing: true,
+        })
+        .unwrap();
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, "guest-a", &typing);
+            assert!(session.typing.contains_key("guest-a"));
+        }
+        // Stop typing clears it.
+        let stop = serde_json::to_vec(&LinkMessage::Typing {
+            v: PROTOCOL_VERSION,
+            typing: false,
+        })
+        .unwrap();
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, "guest-a", &stop);
+            assert!(!session.typing.contains_key("guest-a"));
+        }
+        // Our own typing action is sent directly to peers.
+        director
+            .handle_room_action("typing", "", true)
+            .unwrap();
+        match rx_a.try_recv() {
+            Ok(LinkCommand::Send(bytes)) => match serde_json::from_slice::<LinkMessage>(&bytes)
+                .unwrap()
+            {
+                LinkMessage::Typing { typing, .. } => assert!(typing),
+                other => panic!("expected typing, got {other:?}"),
+            },
+            _ => panic!("typing must be sent to the peer"),
+        }
+
+        // Reply to the received message: the sealed frame carries the quoted
+        // message and the local UI message shows the reply.
+        director
+            .handle_room_action("reply", "guest-a:1", false)
+            .unwrap();
+        director.send_text("ответ").unwrap();
+        let bytes = match rx_a.try_recv() {
+            Ok(LinkCommand::Send(bytes)) => bytes,
+            _ => panic!("reply must be broadcast"),
+        };
+        let frame = match serde_json::from_slice::<LinkMessage>(&bytes).unwrap() {
+            LinkMessage::Chat { frame, .. } => frame,
+            other => panic!("expected chat, got {other:?}"),
+        };
+        let decoded = decode_chat_frame(&room_id, &ROOM_KEY, &frame).unwrap();
+        assert_eq!(decoded.text, "ответ");
+        let reply = decoded.reply.expect("reply payload present");
+        assert_eq!(reply.sender_id, "guest-a");
+        assert_eq!(reply.preview, "привет");
+        let session = director.session.as_ref().unwrap();
+        let own = session.messages.last().unwrap();
+        assert!(own.mine);
+        assert_eq!(own.text, "ответ");
+        let ui_reply = own.reply.as_ref().expect("UI reply present");
+        assert_eq!(ui_reply.nickname, "Аня");
+        assert_eq!(ui_reply.preview, "привет");
+        assert!(session.reply_draft.is_none());
+    }
+
+    #[test]
+    fn profile_action_updates_nickname_and_avatar_and_broadcasts_roster() {
+        let (mut director, _messages) = owner_director();
+        let mut rx_a;
+        {
+            let session = director.session.as_mut().unwrap();
+            rx_a = add_connected_peer(session, "guest-a", "inst-a", "Аня", "");
+        }
+        let payload = serde_json::json!({
+            "nickname": "Алексей",
+            "avatar": "QUJD",
+        })
+        .to_string();
+        director
+            .handle_room_action("profile", &payload, false)
+            .unwrap();
+        {
+            let session = director.session.as_ref().unwrap();
+            assert_eq!(session.nickname, "Алексей");
+            assert_eq!(
+                session.known_names.get(OWNER_ID).map(String::as_str),
+                Some("Алексей")
+            );
+            assert_eq!(session.avatars.get(OWNER_ID).map(String::as_str), Some("QUJD"));
+        }
+        let bytes = match rx_a.try_recv() {
+            Ok(LinkCommand::Send(bytes)) => bytes,
+            _ => panic!("profile update must be broadcast as a roster"),
+        };
+        match serde_json::from_slice::<LinkMessage>(&bytes).unwrap() {
+            LinkMessage::Roster { avatars, roster, .. } => {
+                assert_eq!(avatars.get(OWNER_ID).map(String::as_str), Some("QUJD"));
+                assert!(roster.iter().any(|entry| entry.nickname == "Алексей"));
+            }
+            other => panic!("expected roster, got {other:?}"),
+        }
     }
 
     #[test]

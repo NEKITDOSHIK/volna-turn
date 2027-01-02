@@ -51,6 +51,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Микрофон нужен для записи голосовых сообщений в комнате.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Камера нужна, чтобы отсканировать QR-код приглашения друга.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Доступ к фото и видео нужен, чтобы отправлять их в комнату.</string>
 	<key>UILaunchStoryboardName</key>

@@ -15,6 +15,7 @@ use crate::net::turn_endpoint::{TurnTransportMode, resolve_turn_endpoints};
 use crate::vk::TurnCredentials;
 use anyhow::{Result, bail};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -70,6 +71,10 @@ pub enum LinkCommand {
 #[derive(Clone)]
 pub struct LinkHandle {
     tx: mpsc::UnboundedSender<LinkCommand>,
+    /// Bytes handed to `send` that have not been moved into `LinkCore` yet.
+    pending: Arc<AtomicUsize>,
+    /// Bytes waiting in `LinkCore`'s orderly send queue beyond the window.
+    core_pending: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -77,16 +82,39 @@ impl LinkHandle {
     /// Handle detached from any TURN allocation; returns queued commands.
     pub(super) fn test_pair() -> (LinkHandle, mpsc::UnboundedReceiver<LinkCommand>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (LinkHandle { tx }, rx)
+        (
+            LinkHandle {
+                tx,
+                pending: Arc::new(AtomicUsize::new(0)),
+                core_pending: Arc::new(AtomicUsize::new(0)),
+            },
+            rx,
+        )
     }
 }
 
 impl LinkHandle {
     /// Queue one application message for reliable delivery.
     pub fn send(&self, message: Vec<u8>) -> Result<()> {
-        self.tx
-            .send(LinkCommand::Send(message))
-            .map_err(|_| anyhow::anyhow!("соединение с участником закрыто"))
+        let len = message.len();
+        self.pending.fetch_add(len, Ordering::Relaxed);
+        match self.tx.send(LinkCommand::Send(message)) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.pending
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                        Some(value.saturating_sub(len))
+                    })
+                    .ok();
+                Err(anyhow::anyhow!("соединение с участником закрыто"))
+            }
+        }
+    }
+
+    /// Queued bytes not yet in flight on the wire. Used to pace large uploads
+    /// without overflowing the link or delaying cancellation frames.
+    pub fn backlog_bytes(&self) -> usize {
+        self.pending.load(Ordering::Relaxed) + self.core_pending.load(Ordering::Relaxed)
     }
 
     /// Queue a final message (usually `Bye`) and close once it is delivered
@@ -112,9 +140,15 @@ pub fn spawn_link(task: LinkTask) -> LinkHandle {
         tx,
     } = task;
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<LinkCommand>();
-    let handle = LinkHandle { tx: cmd_tx };
+    let pending = Arc::new(AtomicUsize::new(0));
+    let core_pending = Arc::new(AtomicUsize::new(0));
+    let handle = LinkHandle {
+        tx: cmd_tx,
+        pending: pending.clone(),
+        core_pending: core_pending.clone(),
+    };
     tokio::spawn(async move {
-        let pool = PacketPool::new(48);
+        let pool = PacketPool::new(256);
         let mut core = LinkCore::new(keys);
         let mut ticker = tokio::time::interval(LINK_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -130,13 +164,20 @@ pub fn spawn_link(task: LinkTask) -> LinkHandle {
 
         loop {
             while let Some(front) = outbox.front() {
+                let len = front.len();
                 match core.queue_message(front) {
                     Ok(_) => {
                         outbox.pop_front();
+                        pending
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                                Some(value.saturating_sub(len))
+                            })
+                            .ok();
                     }
                     Err(_) => break,
                 }
             }
+            core_pending.store(core.pending_bytes(), Ordering::Relaxed);
 
             // Hand delivered application messages to the director.
             while let Some(message) = core.poll_received() {
@@ -182,6 +223,7 @@ pub fn spawn_link(task: LinkTask) -> LinkHandle {
             if event_reason.is_some() {
                 break;
             }
+            core_pending.store(core.pending_bytes(), Ordering::Relaxed);
 
             if closing_gracefully {
                 let idle = outbox.is_empty() && core.is_idle();

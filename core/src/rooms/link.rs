@@ -26,22 +26,30 @@ use std::time::{Duration, Instant};
 /// Maximum size of one application message (one link-level message).
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 
-const MAX_SEGMENT_PAYLOAD: usize = 700;
+/// Fits a typical 1500-byte path MTU (and 1280-byte IPv6 minimum after TURN
+/// framing) while keeping per-packet overhead low.
+const MAX_SEGMENT_PAYLOAD: usize = 1100;
 /// seq(4) + ack(4) + window(2) + flags(1)
 const HEADER_LEN: usize = 11;
 const FLAG_KEEPALIVE: u8 = 0x01;
-const WINDOW_SEGMENTS: usize = 64;
+/// Enough segments in flight for a large bandwidth-delay product, so a single
+/// 44 KB attachment chunk fits into one round trip instead of stalling on the
+/// old 44 KB window.
+const WINDOW_SEGMENTS: usize = 512;
 /// Receive buffer budget advertised through the flow-control window.
-const RX_BUFFER_LIMIT: usize = 512 * 1024;
+const RX_BUFFER_LIMIT: usize = 2 * 1024 * 1024;
 /// Outgoing backlog limit (unsent + unacknowledged).
-const TX_BUFFER_LIMIT: usize = 1024 * 1024;
+const TX_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES: usize = 4096;
 const INITIAL_RTO: Duration = Duration::from_millis(300);
 const MAX_RTO: Duration = Duration::from_millis(2000);
 const ACK_DELAY: Duration = Duration::from_millis(10);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(4000);
+/// Idle keepalive interval. Longer than before to save battery and mobile
+/// radio wakeups in always-connected personal chats; a dead link is still
+/// detected after several missed keepalives and reconnected automatically.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(8000);
 /// A link with no valid incoming datagram for this long is considered dead.
-pub const LINK_DEAD_AFTER: Duration = Duration::from_millis(45000);
+pub const LINK_DEAD_AFTER: Duration = Duration::from_millis(60000);
 const LINK_AAD: &[u8] = b"volna:link:v1";
 
 struct TxSegment {
@@ -318,6 +326,12 @@ impl LinkCore {
     /// True once at least one valid datagram was received from the peer.
     pub fn is_connected(&self) -> bool {
         self.last_recv.is_some()
+    }
+
+    /// Bytes waiting in the orderly send queue (excluding segments already in
+    /// flight, which the window/retransmission logic is actively draining).
+    pub fn pending_bytes(&self) -> usize {
+        self.tx_data.len()
     }
 
     /// True when there is nothing left to send and nothing unacknowledged.

@@ -64,6 +64,9 @@ pub struct StoredFile {
     /// Reserved nicknames: normalized nickname -> owning device member_key.
     #[serde(default)]
     pub nickname_owners: BTreeMap<String, String>,
+    /// Member id -> compressed avatar JPEG (base64).
+    #[serde(default)]
+    pub avatars: BTreeMap<String, String>,
 }
 
 impl StoredFile {
@@ -398,6 +401,7 @@ mod tests {
             banned_keys: Vec::new(),
             member_key: String::new(),
             nickname_owners: BTreeMap::new(),
+            avatars: BTreeMap::new(),
         }
     }
 
