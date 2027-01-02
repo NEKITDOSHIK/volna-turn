@@ -8,17 +8,19 @@ use super::crypto::{
     seal_signal, wrap_for,
 };
 use super::events::{
-    ApprovedReady, Event, GuestConnected, GuestPrepared, LINK_OWNER_ID, LinkTask, Message, OwnerPrepared,
+    ApprovedReady, Event, GuestConnected, GuestPrepared, LinkTask, Message, OwnerPrepared,
 };
 use super::protocol::{PROTOCOL_VERSION, SignalPayload, approval_aad};
 use super::room::{parse_room_link, unix_ms};
 use super::signaling::{SignalHandle, connect as connect_signaling};
 use super::store::{LocalStore, Role, StoredFile};
 use super::turn_link::{allocate_relay, spawn_link};
+use crate::net::turn::TurnAllocation;
 use crate::vk::{CallJoin, TeamsApi, VkApi};
 use anyhow::{Context, Result, anyhow};
 use futures::FutureExt;
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +31,7 @@ const SIGNALING_TIMEOUT: Duration = Duration::from_secs(15);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Overall budget for approving one guest (TURN allocation + permission).
 const APPROVE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Overall budget for binding the guest relay to the owner's relay.
+/// Overall budget for binding relays and starting a direct link.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn join_error(error: anyhow::Error) -> String {
@@ -37,7 +39,7 @@ fn join_error(error: anyhow::Error) -> String {
 }
 
 fn blocking_error(error: tokio::task::JoinError) -> anyhow::Error {
-    anyhow!("С„РѕРЅРѕРІС‹Р№ СЂР°СЃС‡С‘С‚ РїСЂРµСЂРІР°РЅ: {error}")
+    anyhow!("фоновый расчёт прерван: {error}")
 }
 
 /// Run a background job with a hard deadline and panic isolation. A panic or
@@ -51,7 +53,7 @@ where
     match future.catch_unwind().await {
         Ok(Ok(result)) => result.map_err(join_error),
         Ok(Err(_)) => Err(format!(
-            "РїСЂРµРІС‹С€РµРЅРѕ РІСЂРµРјСЏ РѕР¶РёРґР°РЅРёСЏ ({} СЃ)",
+            "превышено время ожидания ({} с)",
             timeout.as_secs()
         )),
         Err(panic) => {
@@ -60,10 +62,10 @@ where
             } else if let Some(text) = panic.downcast_ref::<String>() {
                 text.clone()
             } else {
-                "РЅРµРёР·РІРµСЃС‚РЅР°СЏ РѕС€РёР±РєР°".to_owned()
+                "неизвестная ошибка".to_owned()
             };
-            crate::log_error!("[chat] С„РѕРЅРѕРІР°СЏ Р·Р°РґР°С‡Р° СѓРїР°Р»Р°: {message}");
-            Err(format!("РІРЅСѓС‚СЂРµРЅРЅСЏСЏ РѕС€РёР±РєР°: {message}"))
+            crate::log_error!("[chat] фоновая задача упала: {message}");
+            Err(format!("внутренняя ошибка: {message}"))
         }
     }
 }
@@ -97,10 +99,12 @@ pub async fn reconnect_signaling_job(
                 {
                     Ok(Ok((signal, _id))) => return Ok(signal),
                     Ok(Err(error)) => last_error = Some(error),
-                    Err(_) => last_error = Some(anyhow!("С‚Р°Р№РјР°СѓС‚ РїРѕРґРєР»СЋС‡РµРЅРёСЏ Рє VK-СЃРёРіРЅР°Р»РёРЅРіСѓ")),
+                    Err(_) => {
+                        last_error = Some(anyhow!("таймаут подключения к VK-сигналингу"))
+                    }
                 }
             }
-            Err(last_error.unwrap_or_else(|| anyhow!("РЅРµ СѓРґР°Р»РѕСЃСЊ РїРµСЂРµРїРѕРґРєР»СЋС‡РёС‚СЊ VK-СЃРёРіРЅР°Р»РёРЅРі")))
+            Err(last_error.unwrap_or_else(|| anyhow!("не удалось переподключить VK-сигналинг")))
         },
         Duration::from_secs(100),
     )
@@ -142,19 +146,17 @@ async fn prepare_owner_inner(
     let (call, link) = match job.link_input.as_deref() {
         Some(input) => {
             let parsed = parse_room_link(input)?;
-            // Joining an existing call works without a VK account: with a VK
-            // token through VK Calls, otherwise through VK Teams guest access.
             let call = match token {
                 Some(token) => VkApi::new()?
                     .join_by_link_any(Some(token), &parsed.join_hash)
                     .await
-                    .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРєР»СЋС‡РёС‚СЊСЃСЏ Рє VK-Р·РІРѕРЅРєСѓ РїРѕ СЃСЃС‹Р»РєРµ")?,
+                    .context("не удалось подключиться к VK-звонку по ссылке")?,
                 None => TeamsApi::new()?
                     .join_call(&parsed.join_hash)
                     .await
-                    .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРєР»СЋС‡РёС‚СЊСЃСЏ Рє Р·РІРѕРЅРєСѓ С‡РµСЂРµР· VK Teams")?,
+                    .context("не удалось подключиться к звонку через VK Teams")?,
             };
-            crate::log_error!("[chat] РІР»Р°РґРµР»РµС† РїРѕРґРєР»СЋС‡РёР»СЃСЏ Рє Р·РІРѕРЅРєСѓ РїРѕ СЃСЃС‹Р»РєРµ");
+            crate::log_error!("[chat] владелец подключился к звонку по ссылке");
             (call, parsed)
         }
         None => match token {
@@ -163,23 +165,23 @@ async fn prepare_owner_inner(
                 let raw = call
                     .join_link
                     .clone()
-                    .context("VK РЅРµ РІРµСЂРЅСѓР» СЃСЃС‹Р»РєСѓ РЅР° СЃРѕР·РґР°РЅРЅС‹Р№ Р·РІРѕРЅРѕРє")?;
+                    .context("VK не вернул ссылку на созданный звонок")?;
                 let parsed = parse_room_link(&raw)?;
-                crate::log_error!("[chat] РІР»Р°РґРµР»РµС† СЃРѕР·РґР°Р» Р·РІРѕРЅРѕРє С‡РµСЂРµР· Р°РєРєР°СѓРЅС‚ VK");
+                crate::log_error!("[chat] владелец создал звонок через аккаунт VK");
                 (call, parsed)
             }
             None => {
                 let call = TeamsApi::new()?
                     .create_call()
                     .await
-                    .context("РЅРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ Р·РІРѕРЅРѕРє С‡РµСЂРµР· VK Teams")?;
+                    .context("не удалось создать звонок через VK Teams")?;
                 let raw = call
                     .join_link
                     .clone()
-                    .context("VK Teams РЅРµ РІРµСЂРЅСѓР» СЃСЃС‹Р»РєСѓ РЅР° СЃРѕР·РґР°РЅРЅС‹Р№ Р·РІРѕРЅРѕРє")?;
+                    .context("VK Teams не вернул ссылку на созданный звонок")?;
                 let parsed = parse_room_link(&raw)?;
                 crate::log_error!(
-                    "[chat] РІР»Р°РґРµР»РµС† СЃРѕР·РґР°Р» Р·РІРѕРЅРѕРє С‡РµСЂРµР· VK Teams (Р±РµР· РІС…РѕРґР° РІ VK)"
+                    "[chat] владелец создал звонок через VK Teams (без входа в VK)"
                 );
                 (call, parsed)
             }
@@ -197,7 +199,7 @@ async fn prepare_owner_inner(
         ),
     )
     .await
-    .map_err(|_| anyhow!("С‚Р°Р№РјР°СѓС‚ РїРѕРґРєР»СЋС‡РµРЅРёСЏ Рє VK-СЃРёРіРЅР°Р»РёРЅРіСѓ"))??;
+    .map_err(|_| anyhow!("таймаут подключения к VK-сигналингу"))??;
 
     // PBKDF2 is CPU-bound; keep it off the async workers and off the actor.
     let password = job.password.clone();
@@ -211,10 +213,9 @@ async fn prepare_owner_inner(
         let password_key = derive_password_key(&password, &room_id, PASSWORD_ITERATIONS);
         let data = match existing_file {
             Some(mut data) => {
-                // Reopening a saved owner room: keep the room key, history
-                // and known names, refresh only the mutable profile fields.
                 data.room_id = room_id;
                 data.link = link_text;
+                data.role = Role::Owner;
                 data.member_id = owner_id.clone();
                 data.owner_id = owner_id.clone();
                 data.nickname = nickname.clone();
@@ -236,6 +237,7 @@ async fn prepare_owner_inner(
                 own_ids: Vec::new(),
                 admins: Vec::new(),
                 banned: Vec::new(),
+                banned_keys: Vec::new(),
                 member_key: String::new(),
                 nickname_owners: BTreeMap::new(),
             },
@@ -295,13 +297,13 @@ async fn prepare_guest_inner(
         Some(token) => VkApi::new()?
             .join_by_link_any(Some(token), &link.join_hash)
             .await
-            .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРєР»СЋС‡РёС‚СЊСЃСЏ Рє VK-Р·РІРѕРЅРєСѓ РїРѕ СЃСЃС‹Р»РєРµ")?,
+            .context("не удалось подключиться к VK-звонку по ссылке")?,
         None => TeamsApi::new()?
             .join_call(&link.join_hash)
             .await
-            .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРєР»СЋС‡РёС‚СЊСЃСЏ Рє Р·РІРѕРЅРєСѓ С‡РµСЂРµР· VK Teams")?,
+            .context("не удалось подключиться к звонку через VK Teams")?,
     };
-    crate::log_error!("[chat] РіРѕСЃС‚СЊ РїРѕРґРєР»СЋС‡РёР»СЃСЏ Рє Р·РІРѕРЅРєСѓ РїРѕ СЃСЃС‹Р»РєРµ");
+    crate::log_error!("[chat] гость подключился к звонку по ссылке");
 
     let password = job.password.clone();
     let room_id = link.room_id.clone();
@@ -313,10 +315,8 @@ async fn prepare_guest_inner(
         tokio::task::spawn_blocking(move || -> Result<([u8; 32], KeyPair, LocalStore)> {
             let password_key = derive_password_key(&password, &room_id, PASSWORD_ITERATIONS);
             let keys = KeyPair::generate();
-            // Skeleton only: not written to disk until the owner approves the
-            // join and sends Welcome with the room key. When re-entering a
-            // saved room, keep old member ids and local history so our own
-            // messages stay "mine" after the owner assigns a new guest id.
+            // Skeleton only: not written to disk until an approver admits the
+            // join and sends Welcome/History with the room key.
             let data = match previous_file {
                 Some(mut previous) => {
                     previous.mark_own(&previous.member_id.clone());
@@ -334,6 +334,7 @@ async fn prepare_guest_inner(
                         own_ids: previous.own_ids,
                         admins: previous.admins,
                         banned: previous.banned,
+                        banned_keys: previous.banned_keys,
                         member_key: member_key.clone(),
                         nickname_owners: previous.nickname_owners,
                     }
@@ -352,6 +353,7 @@ async fn prepare_guest_inner(
                     own_ids: Vec::new(),
                     admins: Vec::new(),
                     banned: Vec::new(),
+                    banned_keys: Vec::new(),
                     member_key,
                     nickname_owners: BTreeMap::new(),
                 },
@@ -374,11 +376,11 @@ async fn prepare_guest_inner(
         ),
     )
     .await
-    .map_err(|_| anyhow!("С‚Р°Р№РјР°СѓС‚ РїРѕРґРєР»СЋС‡РµРЅРёСЏ Рє VK-СЃРёРіРЅР°Р»РёРЅРіСѓ"))??;
+    .map_err(|_| anyhow!("таймаут подключения к VK-сигналингу"))??;
 
     let allocation = allocate_relay(&call.turn)
         .await
-        .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РІС‹РґРµР»РёС‚СЊ TURN-СЂРµР»РµР№ РґР»СЏ РїРѕРґРєР»СЋС‡РµРЅРёСЏ Рє РєРѕРјРЅР°С‚Рµ")?;
+        .context("не удалось выделить TURN-релей для подключения к комнате")?;
     let relay_addr = allocation.local_addr();
 
     let payload = SignalPayload::JoinRequest {
@@ -409,9 +411,9 @@ async fn prepare_guest_inner(
     })
 }
 
-/// Owner side of a single approval: allocate a TURN relay for the guest, bind
-/// it to the guest's relay, start the link task, wrap the room key and send
-/// `JoinApproved` over VK signaling.
+/// Admission host side of a single approval: allocate a TURN relay for the
+/// joiner, bind it to the joiner's relay, start the initial reliable link,
+/// wrap the room key and send `JoinApproved` over VK signaling.
 pub struct ApproveJob {
     pub generation: u64,
     pub instance_id: String,
@@ -419,10 +421,12 @@ pub struct ApproveJob {
     pub nickname: String,
     pub member_key: String,
     pub guest_pubkey: [u8; 32],
-    pub guest_relay_addr: std::net::SocketAddr,
+    pub guest_relay_addr: SocketAddr,
     pub room_id: String,
     pub room_key: [u8; 32],
     pub password_key: [u8; 32],
+    /// Member id / instance id / nickname of the member doing the approval
+    /// (the owner, or the elected host in an ownerless room).
     pub owner_id: String,
     pub owner_instance_id: String,
     pub owner_nickname: String,
@@ -440,12 +444,11 @@ pub async fn run_approve(job: ApproveJob, tx: mpsc::UnboundedSender<Message>) {
             }));
         }
         Err(reason) => {
-            crate::log_error!("[chat] РЅРµ СѓРґР°Р»РѕСЃСЊ РѕРґРѕР±СЂРёС‚СЊ СѓС‡Р°СЃС‚РЅРёРєР°: {reason}");
-            // Tell the guest that this owner could not set up the link.
+            crate::log_error!("[chat] не удалось одобрить участника: {reason}");
             let payload = SignalPayload::JoinRejected {
                 v: PROTOCOL_VERSION,
                 instance_id: job.instance_id.clone(),
-                reason: "Р’Р»Р°РґРµР»СЊС†Сѓ РЅРµ СѓРґР°Р»РѕСЃСЊ СѓСЃС‚Р°РЅРѕРІРёС‚СЊ СЃРѕРµРґРёРЅРµРЅРёРµ. РџРѕРїСЂРѕР±СѓР№С‚Рµ РµС‰С‘ СЂР°Р·.".to_owned(),
+                reason: "Не удалось установить соединение с комнатой. Попробуйте ещё раз.".to_owned(),
             };
             if let Ok(json) = serde_json::to_vec(&payload)
                 && let Ok(blob) = seal_signal(&job.password_key, &job.room_id, &json)
@@ -464,13 +467,14 @@ pub async fn run_approve(job: ApproveJob, tx: mpsc::UnboundedSender<Message>) {
 async fn approve_inner(job: &ApproveJob, tx: &mpsc::UnboundedSender<Message>) -> Result<ApprovedReady> {
     let allocation = allocate_relay(&job.turn)
         .await
-        .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РІС‹РґРµР»РёС‚СЊ TURN-СЂРµР»РµР№ РґР»СЏ СѓС‡Р°СЃС‚РЅРёРєР°")?;
+        .context("не удалось выделить TURN-релей для участника")?;
     allocation
         .bind_relay_peer(job.guest_relay_addr)
         .await
-        .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРёРІСЏР·Р°С‚СЊ TURN-РєР°РЅР°Р» Рє СЂРµР»РµСЋ СѓС‡Р°СЃС‚РЅРёРєР°")?;
+        .context("не удалось привязать TURN-канал к релею участника")?;
     let receiver = allocation.take_receiver()?;
     let owner_relay_addr = allocation.local_addr().to_string();
+    // Link keys: joiner is the "guest" side, approver is the "owner" side.
     let keys = derive_link_keys(&job.room_key, &job.guest_id, &job.owner_id);
     let link = spawn_link(LinkTask {
         allocation,
@@ -510,139 +514,15 @@ async fn approve_inner(job: &ApproveJob, tx: &mpsc::UnboundedSender<Message>) ->
     })
 }
 
-/// New hub owner accepts a migrating guest: allocates its relay, binds it to
-/// the guest's freshly allocated relay, starts the link and sends HubReady.
-pub struct HubAcceptJob {
-    pub generation: u64,
-    pub guest_id: String,
-    pub instance_id: String,
-    pub nickname: String,
-    pub guest_relay_addr: std::net::SocketAddr,
-    pub room_id: String,
-    pub room_key: [u8; 32],
-    pub password_key: [u8; 32],
-    pub owner_id: String,
-    pub turn: crate::vk::TurnCredentials,
-    pub signal: SignalHandle,
-}
-
-pub async fn run_hub_accept(job: HubAcceptJob, tx: mpsc::UnboundedSender<Message>) {
-    let generation = job.generation;
-    let guest_id = job.guest_id.clone();
-    let result = guarded(
-        async {
-            let allocation = allocate_relay(&job.turn)
-                .await
-                .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РІС‹РґРµР»РёС‚СЊ TURN-СЂРµР»РµР№ РґР»СЏ СѓС‡Р°СЃС‚РЅРёРєР°")?;
-            allocation
-                .bind_relay_peer(job.guest_relay_addr)
-                .await
-                .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРёРІСЏР·Р°С‚СЊ TURN-РєР°РЅР°Р» Рє СЂРµР»РµСЋ СѓС‡Р°СЃС‚РЅРёРєР°")?;
-            let receiver = allocation.take_receiver()?;
-            let owner_relay_addr = allocation.local_addr();
-            let keys = derive_link_keys(&job.room_key, &job.guest_id, &job.owner_id);
-            let link = spawn_link(LinkTask {
-                allocation,
-                receiver,
-                keys,
-                generation: job.generation,
-                link_id: job.guest_id.clone(),
-                tx: tx.clone(),
-            });
-            let payload = SignalPayload::HubReady {
-                v: PROTOCOL_VERSION,
-                guest_id: job.guest_id.clone(),
-                owner_relay_addr: owner_relay_addr.to_string(),
-            };
-            let json = serde_json::to_vec(&payload)?;
-            let blob = seal_signal(&job.password_key, &job.room_id, &json)?;
-            job.signal.send_custom_data(blob)?;
-            Ok((owner_relay_addr, link))
-        },
-        CONNECT_TIMEOUT,
-    )
-    .await;
-    match result {
-        Ok((owner_relay_addr, link)) => {
-            let _ = tx.send(Message::Event(Event::HubLinkReady {
-                generation,
-                guest_id,
-                instance_id: job.instance_id,
-                nickname: job.nickname,
-                link,
-                owner_relay_addr,
-                guest_relay_addr: job.guest_relay_addr,
-            }));
-        }
-        Err(reason) => {
-            let _ = tx.send(Message::Event(Event::ApproveFailed {
-                generation,
-                instance_id: guest_id,
-                reason,
-            }));
-        }
-    }
-}
-
-/// Guest migrating to a new hub: allocate a fresh TURN relay.
-pub async fn run_guest_hub_allocate(
-    generation: u64,
-    turn: crate::vk::TurnCredentials,
-    tx: mpsc::UnboundedSender<Message>,
-) {
-    let result = guarded(
-        async {
-            let allocation = allocate_relay(&turn)
-                .await
-                .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РІС‹РґРµР»РёС‚СЊ TURN-СЂРµР»РµР№ РґР»СЏ РЅРѕРІРѕРіРѕ РІР»Р°РґРµР»СЊС†Р°")?;
-            let relay_addr = allocation.local_addr();
-            Ok((allocation, relay_addr))
-        },
-        CONNECT_TIMEOUT,
-    )
-    .await;
-    let _ = tx.send(Message::Event(Event::HubAllocated { generation, result }));
-}
-
-/// Guest migrating to a new hub: bind its fresh relay to the new owner relay
-/// and start a new reliable link.
-pub async fn run_guest_hub_connect(
-    generation: u64,
-    allocation: Arc<crate::net::turn::TurnAllocation>,
-    owner_relay_addr: std::net::SocketAddr,
-    keys: LinkKeys,
-    tx: mpsc::UnboundedSender<Message>,
-) {
-    let result = guarded(
-        async {
-            allocation
-                .bind_relay_peer(owner_relay_addr)
-                .await
-                .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРёРІСЏР·Р°С‚СЊ TURN-РєР°РЅР°Р» Рє СЂРµР»РµСЋ РЅРѕРІРѕРіРѕ РІР»Р°РґРµР»СЊС†Р°")?;
-            let receiver = allocation.take_receiver()?;
-            let link = spawn_link(LinkTask {
-                allocation: allocation.clone(),
-                receiver,
-                keys,
-                generation,
-                link_id: LINK_OWNER_ID.to_owned(),
-                tx: tx.clone(),
-            });
-            Ok(GuestConnected { link })
-        },
-        CONNECT_TIMEOUT,
-    )
-    .await;
-    let _ = tx.send(Message::Event(Event::GuestLinkReady { generation, result }));
-}
-
-/// Guest side of an approval: bind the guest relay to the owner's relay and
-/// start the link task.
+/// Joiner side of an approval: bind the joiner relay to the approver's relay
+/// and start the initial link.
 pub struct GuestConnectJob {
     pub generation: u64,
-    pub allocation: Arc<crate::net::turn::TurnAllocation>,
-    pub owner_relay_addr: std::net::SocketAddr,
-    pub keys: super::crypto::LinkKeys,
+    /// Member id of the approver (used as the link id).
+    pub link_id: String,
+    pub allocation: Arc<TurnAllocation>,
+    pub owner_relay_addr: SocketAddr,
+    pub keys: LinkKeys,
 }
 
 pub async fn run_connect_guest(job: GuestConnectJob, tx: mpsc::UnboundedSender<Message>) {
@@ -651,17 +531,20 @@ pub async fn run_connect_guest(job: GuestConnectJob, tx: mpsc::UnboundedSender<M
             job.allocation
                 .bind_relay_peer(job.owner_relay_addr)
                 .await
-                .context("РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРёРІСЏР·Р°С‚СЊ TURN-РєР°РЅР°Р» Рє СЂРµР»РµСЋ РІР»Р°РґРµР»СЊС†Р°")?;
+                .context("не удалось привязать TURN-канал к релею комнаты")?;
             let receiver = job.allocation.take_receiver()?;
             let link = spawn_link(LinkTask {
                 allocation: job.allocation.clone(),
                 receiver,
                 keys: job.keys,
                 generation: job.generation,
-                link_id: LINK_OWNER_ID.to_owned(),
+                link_id: job.link_id.clone(),
                 tx: tx.clone(),
             });
-            Ok(GuestConnected { link })
+            Ok(GuestConnected {
+                peer_id: job.link_id,
+                link,
+            })
         },
         CONNECT_TIMEOUT,
     )
@@ -670,4 +553,155 @@ pub async fn run_connect_guest(job: GuestConnectJob, tx: mpsc::UnboundedSender<M
         generation: job.generation,
         result,
     }));
+}
+
+/// Newly joined member allocates one TURN relay for a direct mesh link to an
+/// existing peer.
+pub async fn run_peer_allocate(
+    generation: u64,
+    target_id: String,
+    turn: crate::vk::TurnCredentials,
+    tx: mpsc::UnboundedSender<Message>,
+) {
+    let result = guarded(
+        async {
+            let allocation = allocate_relay(&turn)
+                .await
+                .context("не удалось выделить TURN-релей для связи с участником")?;
+            let relay_addr = allocation.local_addr();
+            Ok((allocation, relay_addr))
+        },
+        CONNECT_TIMEOUT,
+    )
+    .await;
+    let _ = tx.send(Message::Event(Event::PeerAllocated {
+        generation,
+        target_id,
+        result,
+    }));
+}
+
+/// Initiator side of a mesh link: bind its relay to the peer's relay and start
+/// the direct reliable link.
+pub async fn run_peer_connect(
+    generation: u64,
+    peer_id: String,
+    peer_instance_id: String,
+    peer_nickname: String,
+    allocation: Arc<TurnAllocation>,
+    peer_relay_addr: SocketAddr,
+    keys: LinkKeys,
+    tx: mpsc::UnboundedSender<Message>,
+) {
+    let result = guarded(
+        async {
+            allocation
+                .bind_relay_peer(peer_relay_addr)
+                .await
+                .context("не удалось привязать TURN-канал к релею участника")?;
+            let receiver = allocation.take_receiver()?;
+            let link = spawn_link(LinkTask {
+                allocation: allocation.clone(),
+                receiver,
+                keys,
+                generation,
+                link_id: peer_id.clone(),
+                tx: tx.clone(),
+            });
+            Ok(GuestConnected {
+                peer_id: peer_id.clone(),
+                link,
+            })
+        },
+        CONNECT_TIMEOUT,
+    )
+    .await;
+    let _ = tx.send(Message::Event(Event::PeerLinkReady {
+        generation,
+        peer_id,
+        instance_id: peer_instance_id,
+        nickname: peer_nickname,
+        result,
+    }));
+}
+
+/// Existing member side of a mesh link: allocate its relay, bind it to the
+/// joiner's relay, start the link and send `PeerReady` so the joiner can bind
+/// its side.
+pub struct PeerAcceptJob {
+    pub generation: u64,
+    pub joiner_id: String,
+    pub joiner_instance_id: String,
+    pub joiner_nickname: String,
+    pub joiner_relay_addr: SocketAddr,
+    pub self_id: String,
+    pub self_instance_id: String,
+    pub self_nickname: String,
+    pub room_id: String,
+    pub room_key: [u8; 32],
+    pub password_key: [u8; 32],
+    pub turn: crate::vk::TurnCredentials,
+    pub signal: SignalHandle,
+}
+
+pub async fn run_peer_accept(job: PeerAcceptJob, tx: mpsc::UnboundedSender<Message>) {
+    let generation = job.generation;
+    let peer_id = job.joiner_id.clone();
+    let result = guarded(
+        async {
+            let allocation = allocate_relay(&job.turn)
+                .await
+                .context("не удалось выделить TURN-релей для участника")?;
+            allocation
+                .bind_relay_peer(job.joiner_relay_addr)
+                .await
+                .context("не удалось привязать TURN-канал к релею участника")?;
+            let receiver = allocation.take_receiver()?;
+            let self_relay_addr = allocation.local_addr();
+            // The joiner is the "guest" side of the pair key derivation.
+            let keys = derive_link_keys(&job.room_key, &job.joiner_id, &job.self_id);
+            let link = spawn_link(LinkTask {
+                allocation,
+                receiver,
+                keys,
+                generation: job.generation,
+                link_id: job.joiner_id.clone(),
+                tx: tx.clone(),
+            });
+            let payload = SignalPayload::PeerReady {
+                v: PROTOCOL_VERSION,
+                from_id: job.self_id.clone(),
+                from_instance_id: job.self_instance_id.clone(),
+                nickname: job.self_nickname.clone(),
+                to_id: job.joiner_id.clone(),
+                relay_addr: self_relay_addr.to_string(),
+            };
+            let json = serde_json::to_vec(&payload)?;
+            let blob = seal_signal(&job.password_key, &job.room_id, &json)?;
+            job.signal.send_custom_data(blob)?;
+            Ok((self_relay_addr, link))
+        },
+        CONNECT_TIMEOUT,
+    )
+    .await;
+    match result {
+        Ok((_self_relay_addr, link)) => {
+            let _ = tx.send(Message::Event(Event::PeerAcceptReady {
+                generation,
+                peer_id,
+                instance_id: job.joiner_instance_id,
+                nickname: job.joiner_nickname,
+                link,
+                relay_addr: job.joiner_relay_addr,
+            }));
+        }
+        Err(reason) => {
+            crate::log_error!("[chat] не удалось принять участника {peer_id}: {reason}");
+            let _ = tx.send(Message::Event(Event::PeerAcceptFailed {
+                generation,
+                peer_id,
+                reason,
+            }));
+        }
+    }
 }

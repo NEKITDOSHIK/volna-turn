@@ -161,7 +161,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// В режиме «Впускать автоматически» владелец подтверждает новые заявки
   /// сам, не дожидаясь нажатия кнопки. По умолчанию включено.
   void _maybeAutoApprove(_Snapshot snap) {
-    if (!_autoApprove || snap.phase != 'connected' || snap.role != 'owner') {
+    if (!_autoApprove || snap.phase != 'connected' || !snap.canApprove) {
       _autoApproving.clear();
       return;
     }
@@ -781,8 +781,8 @@ class _ChatScreenState extends State<ChatScreen> {
         content: const Text(
           'Комната останется сохранённой на устройстве, но локальная история '
           'переписки при выходе удаляется — при возврате её пришлют участники '
-          'комнаты. Если вы владелец и в комнате есть другие участники, '
-          'владение перейдёт одному из них, и комната продолжит работать.',
+          'комнаты. Если вы владелец, комната продолжит работать без '
+          'владельца: владение никому не передаётся.',
         ),
         actions: [
           TextButton(
@@ -1873,7 +1873,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // -------------------------------------------------------------------------
 
   Widget _buildSession(_Snapshot snap, bool compact) {
-    final isOwner = snap.isOwner;
+    final canApproveBar = snap.canApprove;
     final connected = snap.phase == 'connected';
     final failed = snap.phase == 'failed';
     final link = snap.link;
@@ -1889,9 +1889,9 @@ class _ChatScreenState extends State<ChatScreen> {
           const SizedBox(height: 10),
           _linkBar(link),
         ],
-        if (isOwner && connected && !typingCompact) ...[
+        if (canApproveBar && connected && !typingCompact) ...[
           const SizedBox(height: 10),
-          _autoApproveBar(),
+          _autoApproveBar(snap),
         ],
         if (snap.error != null) ...[
           const SizedBox(height: 10),
@@ -1923,12 +1923,12 @@ class _ChatScreenState extends State<ChatScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              if (isOwner) ...[
+                              if (canApproveBar) ...[
                                 Expanded(flex: 4, child: _pendingCard(snap)),
                                 const SizedBox(height: 12),
                               ],
                               Expanded(
-                                flex: isOwner ? 5 : 1,
+                                flex: canApproveBar ? 5 : 1,
                                 child: _membersCard(snap),
                               ),
                             ],
@@ -1963,7 +1963,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (snap.isOwner) ...[
+                      if (snap.canApprove) ...[
                         SizedBox(
                           height: pendingHeight,
                           child: _pendingCard(snap),
@@ -2106,7 +2106,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final disconnectLabel = connected || failed ? 'Выйти' : 'Отменить';
     final subtitle = isOwner
         ? 'Вы — владелец и подтверждаете новых участников'
-        : 'Вы — участник комнаты';
+        : snap.ownerless
+            ? 'Комната без владельца — вы обычный участник'
+            : 'Вы — участник комнаты';
     final button = OutlinedButton.icon(
       onPressed: _busy ? null : _disconnect,
       icon: Icon(Icons.logout_rounded, size: compact ? 16 : 17),
@@ -2372,7 +2374,7 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _autoApproveBar() {
+  Widget _autoApproveBar(_Snapshot snap) {
     final color = _autoApprove ? VolnaColors.aqua : VolnaColors.amber;
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
@@ -2435,16 +2437,17 @@ class _ChatScreenState extends State<ChatScreen> {
               }
             },
           ),
-          IconButton(
-            tooltip: 'Удалить комнату',
-            visualDensity: VisualDensity.compact,
-            onPressed: _confirmDeleteRoom,
-            icon: const Icon(
-              Icons.delete_forever_rounded,
-              size: 20,
-              color: VolnaColors.coral,
+          if (snap.isOwner)
+            IconButton(
+              tooltip: 'Удалить комнату',
+              visualDensity: VisualDensity.compact,
+              onPressed: _confirmDeleteRoom,
+              icon: const Icon(
+                Icons.delete_forever_rounded,
+                size: 20,
+                color: VolnaColors.coral,
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -3453,6 +3456,87 @@ Widget _attachmentProgress(_ChatAttachment attachment, String label) {
   );
 }
 
+class _LocalImage extends StatefulWidget {
+  const _LocalImage({
+    required this.path,
+    this.width,
+    this.height,
+    this.fit = BoxFit.cover,
+  });
+
+  final String path;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+
+  @override
+  State<_LocalImage> createState() => _LocalImageState();
+}
+
+class _LocalImageState extends State<_LocalImage> {
+  Future<Uint8List>? _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LocalImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) _load();
+  }
+
+  void _load() {
+    _future = File(widget.path).readAsBytes();
+  }
+
+  Widget _broken() => Container(
+        width: widget.width ?? 260,
+        height: widget.height ?? 140,
+        color: VolnaColors.surfaceSoft,
+        alignment: Alignment.center,
+        child: const Icon(
+          Icons.broken_image_rounded,
+          color: VolnaColors.textFaint,
+          size: 36,
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) return _broken();
+        final data = snapshot.data;
+        if (data == null || data.isEmpty) {
+          return SizedBox(
+            width: widget.width ?? 80,
+            height: widget.height ?? 80,
+            child: const Center(
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.2),
+              ),
+            ),
+          );
+        }
+        return Image.memory(
+          data,
+          width: widget.width,
+          height: widget.height,
+          fit: widget.fit,
+          gaplessPlayback: true,
+          errorBuilder: (_, _, _) => _broken(),
+        );
+      },
+    );
+  }
+}
+
 class _ImageAttachment extends StatelessWidget {
   const _ImageAttachment({
     required this.attachment,
@@ -3471,26 +3555,14 @@ class _ImageAttachment extends StatelessWidget {
     if (path == null) {
       return _attachmentProgress(attachment, 'Загрузка изображения…');
     }
-    final file = File(path);
     final sending = status == 'sending';
     final preview = ClipRRect(
       borderRadius: BorderRadius.circular(10),
-      child: Image.file(
-        file,
+      child: _LocalImage(
+        path: path,
         width: 260,
         height: 190,
         fit: BoxFit.cover,
-        errorBuilder: (_, _, _) => Container(
-          width: 260,
-          height: 120,
-          color: VolnaColors.surfaceSoft,
-          alignment: Alignment.center,
-          child: const Icon(
-            Icons.broken_image_rounded,
-            color: VolnaColors.textFaint,
-            size: 36,
-          ),
-        ),
       ),
     );
     return Column(
@@ -3510,14 +3582,9 @@ class _ImageAttachment extends StatelessWidget {
                           children: [
                             InteractiveViewer(
                               child: Center(
-                                child: Image.file(
-                                  file,
+                                child: _LocalImage(
+                                  path: path,
                                   fit: BoxFit.contain,
-                                  errorBuilder: (_, _, _) => const Icon(
-                                    Icons.broken_image_rounded,
-                                    color: Colors.white54,
-                                    size: 64,
-                                  ),
                                 ),
                               ),
                             ),
@@ -3984,6 +4051,8 @@ class _Snapshot {
     required this.ownerNickname,
     required this.members,
     required this.maxMembers,
+    required this.canApprove,
+    required this.ownerless,
     required this.pending,
     required this.messages,
     required this.status,
@@ -4001,6 +4070,8 @@ class _Snapshot {
   final String? ownerNickname;
   final List<_Member> members;
   final int maxMembers;
+  final bool canApprove;
+  final bool ownerless;
   final List<_Pending> pending;
   final List<_ChatMessage> messages;
   final String? status;
@@ -4024,6 +4095,8 @@ class _Snapshot {
           .map(_Member.fromJson)
           .toList(),
       maxMembers: _asInt(json['max_members'], 20),
+      canApprove: json['can_approve'] as bool? ?? false,
+      ownerless: json['ownerless'] as bool? ?? false,
       pending: ((json['pending'] as List<dynamic>?) ?? const <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .map(_Pending.fromJson)

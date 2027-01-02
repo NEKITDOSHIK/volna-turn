@@ -55,6 +55,9 @@ pub struct StoredFile {
     /// Nicknames banned from the room (case-insensitive).
     #[serde(default)]
     pub banned: Vec<String>,
+    /// Device member keys banned from the room.
+    #[serde(default)]
+    pub banned_keys: Vec<String>,
     /// Persistent device identity for guest nickname ownership checks.
     #[serde(default)]
     pub member_key: String,
@@ -392,6 +395,7 @@ mod tests {
             own_ids: Vec::new(),
             admins: Vec::new(),
             banned: Vec::new(),
+            banned_keys: Vec::new(),
             member_key: String::new(),
             nickname_owners: BTreeMap::new(),
         }

@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const MAX_NICKNAME_CHARS: usize = 32;
 pub const MAX_TEXT_BYTES: usize = 16_000;
 
@@ -49,26 +49,25 @@ pub enum SignalPayload {
         v: u8,
         instance_id: String,
     },
-    /// New hub owner announces itself after an ownership transfer.
-    HubOffer {
+    /// Mesh: a newly joined member asks an existing member for a direct link
+    /// and advertises its own TURN relay.
+    PeerJoin {
         v: u8,
-        owner_id: String,
-        owner_nickname: String,
-        owner_instance_id: String,
-    },
-    /// A guest connects to the new hub with a freshly allocated TURN relay.
-    HubJoin {
-        v: u8,
-        guest_id: String,
-        instance_id: String,
+        from_id: String,
+        from_instance_id: String,
         nickname: String,
+        to_id: String,
         relay_addr: String,
     },
-    /// The new hub allocated its relay and bound the guest's relay.
-    HubReady {
+    /// Mesh: the existing member allocated its relay, bound it to the
+    /// initiator's relay and asks the initiator to bind its side.
+    PeerReady {
         v: u8,
-        guest_id: String,
-        owner_relay_addr: String,
+        from_id: String,
+        from_instance_id: String,
+        nickname: String,
+        to_id: String,
+        relay_addr: String,
     },
 }
 
@@ -86,12 +85,19 @@ pub enum LinkMessage {
         v: u8,
         room_id: String,
         you_id: String,
+        /// Current owner member id; empty when the room is ownerless.
         owner_id: String,
         owner_nickname: String,
         roster: Vec<RosterEntry>,
         known_names: BTreeMap<String, String>,
         #[serde(default)]
         admins: Vec<String>,
+        #[serde(default)]
+        banned: Vec<String>,
+        #[serde(default)]
+        banned_keys: Vec<String>,
+        #[serde(default)]
+        nickname_owners: BTreeMap<String, String>,
     },
     History {
         v: u8,
@@ -103,6 +109,15 @@ pub enum LinkMessage {
         roster: Vec<RosterEntry>,
         #[serde(default)]
         admins: Vec<String>,
+        /// Owner member id; empty when there is no owner.
+        #[serde(default)]
+        owner_id: String,
+        #[serde(default)]
+        banned: Vec<String>,
+        #[serde(default)]
+        banned_keys: Vec<String>,
+        #[serde(default)]
+        nickname_owners: BTreeMap<String, String>,
     },
     Chat {
         v: u8,
@@ -112,16 +127,19 @@ pub enum LinkMessage {
         v: u8,
         action: AdminAction,
     },
-    /// Old owner hands the room over to another participant (new hub).
-    Takeover {
+    /// Current owner hands ownership to another participant. The room keeps
+    /// its mesh links; only the owner flag changes.
+    OwnerChanged {
         v: u8,
-        new_owner_nickname: String,
-        members: Vec<RosterEntry>,
-        admins: Vec<String>,
-        banned: Vec<String>,
-        known_names: BTreeMap<String, String>,
-        nickname_owners: BTreeMap<String, String>,
+        owner_id: String,
+        owner_nickname: String,
     },
+    /// The room was deleted or this member was removed by an admin/owner.
+    Removed {
+        v: u8,
+        reason: String,
+    },
+    /// A peer leaves the room (the room itself keeps working).
     Bye {
         v: u8,
         reason: String,
@@ -131,7 +149,12 @@ pub enum LinkMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum AdminAction {
-    RemoveMember { member_id: String, ban: bool },
+    RemoveMember {
+        member_id: String,
+        nickname: String,
+        member_key: String,
+        ban: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

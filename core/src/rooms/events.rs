@@ -13,9 +13,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-/// Link id used by a guest for its single link to the owner.
-pub const LINK_OWNER_ID: &str = "owner";
-
 /// Everything the director actor accepts. Commands come from the frontend,
 /// events from background tasks.
 pub enum Message {
@@ -123,20 +120,35 @@ pub enum Event {
         generation: u64,
         result: Result<SignalHandle, String>,
     },
-    /// Guest allocated a new relay while migrating to a new hub owner.
-    HubAllocated {
+    /// A newly joined member allocated a relay to initiate a direct mesh link
+    /// to an existing peer.
+    PeerAllocated {
         generation: u64,
+        target_id: String,
         result: Result<(Arc<TurnAllocation>, SocketAddr), String>,
     },
-    /// New hub owner allocated its relay for a migrating guest and bound it.
-    HubLinkReady {
+    /// The initiator bound its relay to the peer's relay and started the link.
+    PeerLinkReady {
         generation: u64,
-        guest_id: String,
+        peer_id: String,
+        instance_id: String,
+        nickname: String,
+        result: Result<GuestConnected, String>,
+    },
+    /// An existing member accepted a `PeerJoin`, bound its relay to the
+    /// joiner's relay and sent `PeerReady`.
+    PeerAcceptReady {
+        generation: u64,
+        peer_id: String,
         instance_id: String,
         nickname: String,
         link: LinkHandle,
-        owner_relay_addr: SocketAddr,
-        guest_relay_addr: SocketAddr,
+        relay_addr: SocketAddr,
+    },
+    PeerAcceptFailed {
+        generation: u64,
+        peer_id: String,
+        reason: String,
     },
     /// One complete application message arrived over a reliable link.
     LinkMessage {
@@ -177,6 +189,7 @@ pub struct GuestPrepared {
 }
 
 pub struct GuestConnected {
+    pub peer_id: String,
     pub link: LinkHandle,
 }
 

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Chat session director: owner hub / guest client state machines, VK call
-//! setup, TURN relay-to-relay links and the UI-facing snapshot.
+//! Chat session director: mesh peer state machine, VK call setup, TURN
+//! relay-to-relay links and the UI-facing snapshot.
 //!
 //! Architecture:
-//! * Every participant joins the VK call (with a logged-in VK account) to
-//!   obtain VK Calls signaling (`custom-data` over the signaling WebSocket)
-//!   and TURN credentials.
-//! * A guest reserves a TURN relay and sends a password-sealed `JoinRequest`
-//!   via signaling. The owner approves explicitly, reserves one TURN relay per
-//!   guest, binds it to the guest's relay, wraps the room key to the guest's
-//!   X25519 key and sends `JoinApproved`.
-//! * Each participant then has one reliable, encrypted link (TURN
-//!   ChannelData) to the owner. The owner relays `MGS1` chat frames sealed
-//!   with the room key between members and syncs history to newcomers.
-//! * All room data is stored locally encrypted with the room password and is
-//!   deleted on disconnect.
+//! * Every participant joins the VK call to obtain VK Calls signaling
+//!   (`custom-data` over the signaling WebSocket) and TURN credentials.
+//! * A joining member reserves a TURN relay and sends a password-sealed
+//!   `JoinRequest` via signaling. The admission host (the owner, or an elected
+//!   admin/first member when the room is ownerless) approves it, binds its
+//!   relay to the joiner's relay, wraps the room key to the joiner's X25519
+//!   key, sends `JoinApproved`, then `Welcome` + history over the first link.
+//! * The joiner then establishes a direct reliable encrypted link (TURN
+//!   ChannelData) to every other member (`PeerJoin`/`PeerReady`). Chat frames,
+//!   attachments and deletions are sent by the origin directly to every peer;
+//!   there is no relay hub, so the room keeps working when the owner leaves.
+//! * All room data is stored locally encrypted with the room password; local
+//!   history is wiped on exit and re-sent by any participant on re-entry.
 
 use super::attachments::{
     self, AttachmentState, CHUNK_RAW_BYTES,
@@ -63,6 +64,11 @@ pub struct UiSnapshot {
     pub owner_nickname: Option<String>,
     pub members: Vec<UiMember>,
     pub max_members: usize,
+    /// Whether this member currently handles join requests (owner, or the
+    /// elected host in an ownerless room).
+    pub can_approve: bool,
+    /// True when the room has no owner (the original owner has left).
+    pub ownerless: bool,
     pub pending: Vec<UiPending>,
     pub messages: Vec<UiMessage>,
     pub status: Option<String>,
@@ -145,12 +151,27 @@ pub(super) struct GuestPendingNet {
     pub(super) last_sent: Instant,
 }
 
-pub(super) struct GuestLinkState {
+pub(super) struct PeerLinkState {
     pub(super) instance_id: String,
-    pub(super) relay_addr: SocketAddr,
+    pub(super) member_key: String,
     pub(super) link: LinkHandle,
     pub(super) last_seq: u64,
+    /// Sealed `JoinApproved` blob kept by the admission host so a repeated
+    /// `JoinRequest` from an already approved member gets the same answer.
     pub(super) approval_blob: String,
+}
+
+/// Newly joined member's pending outgoing direct link to an existing peer.
+pub(super) struct PeerOffer {
+    pub(super) allocation: Option<Arc<TurnAllocation>>,
+    pub(super) relay_addr: Option<SocketAddr>,
+    pub(super) last_sent: Option<Instant>,
+    pub(super) started_at: Instant,
+}
+
+/// Incoming mesh link accepted from a joiner (`peer_accepting` map value).
+pub(super) struct PeerAccepting {
+    pub(super) instance_id: String,
 }
 
 pub(super) struct PendingRequest {
@@ -187,19 +208,19 @@ pub(super) struct ActiveSession {
     /// VK call bundle used to reconnect signaling after long sessions.
     pub(super) call: Option<CallJoin>,
     pub(super) signaling_reconnecting: bool,
-    /// True while a guest is moving to a new hub owner after Takeover/HubOffer.
-    pub(super) migrating: bool,
-    /// Guest: freshly allocated relay waiting for HubReady.
-    pub(super) hub_allocation: Option<(Arc<TurnAllocation>, SocketAddr)>,
     pub(super) signal: Option<SignalHandle>,
-    /// Owner: TURN credentials used for each guest's own allocation.
+    /// TURN credentials used for per-peer allocations.
     pub(super) turn: Option<TurnCredentials>,
     /// Guest: resources held while waiting for approval.
     pub(super) guest_net: Option<GuestPendingNet>,
-    /// Guest: reliable link to the owner.
-    pub(super) link_handle: Option<LinkHandle>,
-    /// Owner: reliable links to approved guests, keyed by guest member id.
-    pub(super) guest_links: HashMap<String, GuestLinkState>,
+    /// Guest: member id of the member who admitted us (our first direct link).
+    pub(super) approver_id: String,
+    /// Direct reliable links to every connected peer, keyed by member id.
+    pub(super) peer_links: HashMap<String, PeerLinkState>,
+    /// Outgoing mesh links we are currently allocating/offering.
+    pub(super) peer_offers: HashMap<String, PeerOffer>,
+    /// Incoming mesh links being set up by existing members.
+    pub(super) peer_accepting: HashMap<String, PeerAccepting>,
     pub(super) members: Vec<RosterEntry>,
     pub(super) known_names: BTreeMap<String, String>,
     pub(super) pending: Vec<PendingRequest>,
@@ -209,6 +230,7 @@ pub(super) struct ActiveSession {
     pub(super) attachments: HashMap<String, AttachmentState>,
     pub(super) admins: Vec<String>,
     pub(super) banned: Vec<String>,
+    pub(super) banned_keys: Vec<String>,
     /// Normalized nickname -> owning device member_key (owner-side registry).
     pub(super) nickname_owners: BTreeMap<String, String>,
     pub(super) deleted_ids: HashSet<String>,
@@ -249,13 +271,13 @@ impl ActiveSession {
             claim_started_at_ms: 0,
             call: None,
             signaling_reconnecting: false,
-            migrating: false,
-            hub_allocation: None,
             signal: None,
             turn: None,
             guest_net: None,
-            link_handle: None,
-            guest_links: HashMap::new(),
+            approver_id: String::new(),
+            peer_links: HashMap::new(),
+            peer_offers: HashMap::new(),
+            peer_accepting: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
             pending: Vec::new(),
@@ -265,6 +287,7 @@ impl ActiveSession {
             attachments: HashMap::new(),
             admins: Vec::new(),
             banned: Vec::new(),
+            banned_keys: Vec::new(),
             nickname_owners: BTreeMap::new(),
             deleted_ids: HashSet::new(),
             next_seq: 1,
@@ -297,13 +320,13 @@ impl ActiveSession {
             claim_started_at_ms: 0,
             call: None,
             signaling_reconnecting: false,
-            migrating: false,
-            hub_allocation: None,
             signal: None,
             turn: None,
             guest_net: None,
-            link_handle: None,
-            guest_links: HashMap::new(),
+            approver_id: String::new(),
+            peer_links: HashMap::new(),
+            peer_offers: HashMap::new(),
+            peer_accepting: HashMap::new(),
             members: Vec::new(),
             known_names: BTreeMap::new(),
             pending: Vec::new(),
@@ -313,6 +336,7 @@ impl ActiveSession {
             attachments: HashMap::new(),
             admins: Vec::new(),
             banned: Vec::new(),
+            banned_keys: Vec::new(),
             nickname_owners: BTreeMap::new(),
             deleted_ids: HashSet::new(),
             next_seq: 1,
@@ -327,6 +351,56 @@ impl ActiveSession {
         if self.messages.len() > MAX_UI_MESSAGES {
             let excess = self.messages.len() - MAX_UI_MESSAGES;
             self.messages.drain(..excess);
+        }
+    }
+
+    /// Whether the owner is currently present in the room.
+    pub(super) fn has_owner(&self) -> bool {
+        !self.owner_id.is_empty()
+            && self.members.iter().any(|entry| entry.id == self.owner_id)
+    }
+
+    /// The member that handles join requests: the owner while present,
+    /// otherwise the first admin (by member id) or the earliest member by id.
+    pub(super) fn is_approver(&self) -> bool {
+        if self.phase != Phase::Connected || self.member_id.is_empty() {
+            return false;
+        }
+        if self.role == Role::Owner && self.has_owner() {
+            return true;
+        }
+        if self.has_owner() {
+            return false;
+        }
+        // Only reachable peers participate in the deterministic host election;
+        // a disconnected ghost can never become the host.
+        let online = |id: &str| id == self.member_id || self.peer_links.contains_key(id);
+        if let Some(admin) = self
+            .members
+            .iter()
+            .filter(|entry| self.admins.iter().any(|id| id == &entry.id) && online(&entry.id))
+            .map(|entry| entry.id.as_str())
+            .min()
+        {
+            return admin == self.member_id;
+        }
+        self.members
+            .iter()
+            .filter(|entry| online(&entry.id))
+            .map(|entry| entry.id.as_str())
+            .min()
+            .is_some_and(|id| id == self.member_id)
+    }
+
+    /// Keep per-peer member keys in sync with the shared nickname registry.
+    pub(super) fn refresh_peer_keys(&mut self) {
+        for (peer_id, state) in self.peer_links.iter_mut() {
+            if state.member_key.trim().is_empty()
+                && let Some(nickname) = self.known_names.get(peer_id)
+                && let Some(key) = self.nickname_owners.get(&nickname.trim().to_lowercase())
+            {
+                state.member_key = key.clone();
+            }
         }
     }
 }
@@ -577,15 +651,21 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
             online: true,
         })
         .collect();
-    let pending = session
-        .pending
-        .iter()
-        .map(|request| UiPending {
-            instance_id: request.instance_id.clone(),
-            nickname: request.nickname.clone(),
-            requested_at_ms: request.requested_at_ms,
-        })
-        .collect();
+    let can_approve = session.is_approver();
+    let pending = if can_approve {
+        session
+            .pending
+            .iter()
+            .map(|request| UiPending {
+                instance_id: request.instance_id.clone(),
+                nickname: request.nickname.clone(),
+                requested_at_ms: request.requested_at_ms,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ownerless = !session.has_owner();
     UiSnapshot {
         revision,
         phase: session.phase.as_str().to_owned(),
@@ -601,6 +681,8 @@ fn build_snapshot(session: Option<&ActiveSession>, revision: u64) -> UiSnapshot 
         owner_nickname: (!session.owner_nickname.is_empty()).then(|| session.owner_nickname.clone()),
         members,
         max_members: MAX_MEMBERS,
+        can_approve,
+        ownerless,
         pending,
         messages: session.messages.clone(),
         status: session.status.clone(),
@@ -625,10 +707,9 @@ pub(super) fn fail_session(session: &mut ActiveSession, reason: String) {
     session.error = Some(reason);
     session.status = None;
     session.guest_net = None;
-    if let Some(link) = session.link_handle.take() {
-        link.shutdown();
-    }
-    for (_, state) in session.guest_links.drain() {
+    session.peer_offers.clear();
+    session.peer_accepting.clear();
+    for (_, state) in session.peer_links.drain() {
         state.link.shutdown();
     }
     session.signal = None;
@@ -909,26 +990,22 @@ pub(super) fn ingest_decoded_frame(
             store.push_frame(frame_b64);
         }
         attachments::cancel_attachment(&room_id, &mut session.attachments, &cancel_id);
-        if let Some(ui) = session
-            .attachments
-            .get(&cancel_id)
-            .map(|state| attachment_ui(&room_id, state))
-        {
-            if let Some(existing) = session.messages.iter_mut().find(|message| {
-                message
-                    .attachment
-                    .as_ref()
-                    .is_some_and(|attachment| attachment.id == cancel_id)
-            }) {
-                existing.attachment = Some(ui);
-                if existing.mine {
-                    existing.status = Some("cancelled".to_owned());
-                }
-            }
-        }
+        // A cancelled upload must disappear for everyone, not leave a stuck
+        // "uploading 1%" placeholder. The tombstone in deleted_ids suppresses
+        // any late chunks of this attachment.
+        apply_deletion(
+            &mut session.messages,
+            &mut session.attachments,
+            &mut session.deleted_ids,
+            &room_id,
+            &cancel_id,
+        );
         return IngestOutcome::AttachmentCancelled;
     }
     if let Some(chunk) = decoded.attachment {
+        if session.deleted_ids.contains(&chunk.id) {
+            return IngestOutcome::Rejected;
+        }
         let room_id = session.room_link.room_id.clone();
         match attachments::accept_chunk(&room_id, &mut session.attachments, &chunk) {
             Ok((meta, complete_now)) => {
@@ -1045,22 +1122,19 @@ pub(super) fn rebuild_messages_from_history(
         }
         if let Some(cancel_id) = &decoded.attachment_cancel {
             attachments::cancel_attachment(room_id, &mut attachments, cancel_id);
-            if let Some(ui) = attachments
-                .get(cancel_id)
-                .map(|state| attachment_ui(room_id, state))
-            {
-                if let Some(existing) = messages.iter_mut().find(|message| {
-                    message
-                        .attachment
-                        .as_ref()
-                        .is_some_and(|attachment| attachment.id == *cancel_id)
-                }) {
-                    existing.attachment = Some(ui);
-                }
-            }
+            apply_deletion(
+                &mut messages,
+                &mut attachments,
+                &mut deleted_ids,
+                room_id,
+                cancel_id,
+            );
             continue;
         }
         if let Some(chunk) = &decoded.attachment {
+            if deleted_ids.contains(&chunk.id) {
+                continue;
+            }
             let Ok((meta, _complete)) =
                 attachments::accept_chunk(room_id, &mut attachments, chunk)
             else {

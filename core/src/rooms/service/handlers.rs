@@ -5,22 +5,32 @@
 
 use super::*;
 use crate::rooms::crypto::{decode_b64, decode_hex_32, link_keys_for_guest, open_signal, random_bytes, random_hex};
-use crate::rooms::events::{ApprovedReady, GuestConnected, GuestPrepared, LINK_OWNER_ID, OwnerPrepared};
-use crate::rooms::protocol::{approval_aad, LinkMessage, SignalPayload, RosterEntry, PROTOCOL_VERSION};
+use crate::rooms::events::{ApprovedReady, GuestConnected, GuestPrepared, OwnerPrepared};
+use crate::rooms::protocol::{
+    AdminAction, LinkMessage, RosterEntry, SignalPayload, approval_aad, PROTOCOL_VERSION,
+};
 use crate::rooms::store::Role;
 use crate::rooms::tasks::{
-    reconnect_signaling_job, run_approve, run_connect_guest, run_guest_hub_allocate,
-    run_guest_hub_connect, run_hub_accept, run_prepare_guest, run_prepare_owner, ApproveJob,
-    GuestConnectJob, GuestJob, HubAcceptJob, OwnerJob,
+    reconnect_signaling_job, run_approve, run_connect_guest, run_peer_accept, run_peer_allocate,
+    run_peer_connect, run_prepare_guest, run_prepare_owner, ApproveJob, GuestConnectJob, GuestJob,
+    OwnerJob, PeerAcceptJob,
 };
 
 const MAX_INSTANCE_ID_LEN: usize = 96;
 /// Pending join requests not refreshed by a repeated `JoinRequest` for this
 /// long are dropped (a waiting guest repeats every 3 seconds).
 const PENDING_TTL_MS: u64 = 60_000;
+/// How often the newly joined member repeats a `PeerJoin` it has not got a
+/// `PeerReady` answer to yet.
+const PEER_RESEND_INTERVAL: Duration = Duration::from_secs(2);
+/// Give up allocating/connecting a direct mesh link after this long.
+const PEER_OFFER_TIMEOUT: Duration = Duration::from_secs(45);
 
-enum GuestOutcome {
+enum LinkOutcome {
     Continue,
+    /// The guest completed the initial Welcome handshake and must now start
+    /// direct links to all other members from the roster.
+    Joined,
     End(String),
 }
 
@@ -275,6 +285,7 @@ impl Director {
                 own_ids: Vec::new(),
                 admins: Vec::new(),
                 banned: Vec::new(),
+                banned_keys: Vec::new(),
                 member_key: String::new(),
                 nickname_owners: BTreeMap::new(),
             });
@@ -330,8 +341,8 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return Err("Нет активной комнаты".to_owned());
         };
-        if session.role != Role::Owner || session.phase != Phase::Connected {
-            return Err("Одобрять заявки может только владелец подключённой комнаты".to_owned());
+        if !session.is_approver() {
+            return Err("Одобрять заявки может только владелец или ответственный участник комнаты".to_owned());
         }
         let Some(index) = session
             .pending
@@ -361,9 +372,9 @@ impl Director {
             room_id: session.room_link.room_id.clone(),
             room_key: session.room_key,
             password_key: session.password_key,
-            owner_id: session.owner_id.clone(),
-            owner_instance_id: session.owner_instance_id.clone(),
-            owner_nickname: session.owner_nickname.clone(),
+            owner_id: session.member_id.clone(),
+            owner_instance_id: session.instance_id.clone(),
+            owner_nickname: session.nickname.clone(),
             turn,
             signal,
         };
@@ -376,8 +387,8 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return Err("Нет активной комнаты".to_owned());
         };
-        if session.role != Role::Owner {
-            return Err("Отклонять заявки может только владелец комнаты".to_owned());
+        if !session.is_approver() {
+            return Err("Отклонять заявки может только владелец или ответственный участник комнаты".to_owned());
         }
         let Some(index) = session
             .pending
@@ -391,7 +402,7 @@ impl Director {
             let payload = SignalPayload::JoinRejected {
                 v: PROTOCOL_VERSION,
                 instance_id: request.instance_id,
-                reason: "Владелец отклонил заявку".to_owned(),
+                reason: "Заявка отклонена".to_owned(),
             };
             let _ = send_signal_payload(
                 signal,
@@ -421,62 +432,24 @@ impl Director {
         )
         .map_err(err_text)?;
 
-        match session.role {
-            Role::Owner => {
-                session.next_seq = session.next_seq.wrapping_add(1);
-                if let Some(store) = session.store.as_mut() {
-                    store.push_frame(&frame);
-                }
-                let sender_id = session.member_id.clone();
-                let nickname = session.nickname.clone();
-                session.push_message(UiMessage {
-                    id: format!("{sender_id}:{sequence}"),
-                    sender_id,
-                    nickname,
-                    text,
-                    sent_at_ms,
-                    mine: true,
-                    attachment: None,
-                    status: Some("sent".to_owned()),
-                });
-                persist_session_store(session);
-                let message = LinkMessage::Chat {
-                    v: PROTOCOL_VERSION,
-                    frame,
-                };
-                for state in session.guest_links.values() {
-                    let _ = send_link_message(&state.link, &message);
-                }
-            }
-            Role::Guest => {
-                let bytes = serde_json::to_vec(&LinkMessage::Chat {
-                    v: PROTOCOL_VERSION,
-                    frame: frame.clone(),
-                })
-                .map_err(|error| error.to_string())?;
-                let Some(link) = session.link_handle.as_ref() else {
-                    return Err("Соединение с владельцем ещё не установлено".to_owned());
-                };
-                link.send(bytes).map_err(err_text)?;
-                session.next_seq = session.next_seq.wrapping_add(1);
-                if let Some(store) = session.store.as_mut() {
-                    store.push_frame(&frame);
-                }
-                let sender_id = session.member_id.clone();
-                let nickname = session.nickname.clone();
-                session.push_message(UiMessage {
-                    id: format!("{sender_id}:{sequence}"),
-                    sender_id,
-                    nickname,
-                    text,
-                    sent_at_ms,
-                    mine: true,
-                    attachment: None,
-                    status: Some("sent".to_owned()),
-                });
-                persist_session_store(session);
-            }
+        session.next_seq = session.next_seq.wrapping_add(1);
+        if let Some(store) = session.store.as_mut() {
+            store.push_frame(&frame);
         }
+        let sender_id = session.member_id.clone();
+        let nickname = session.nickname.clone();
+        session.push_message(UiMessage {
+            id: format!("{sender_id}:{sequence}"),
+            sender_id,
+            nickname,
+            text,
+            sent_at_ms,
+            mine: true,
+            attachment: None,
+            status: Some("sent".to_owned()),
+        });
+        persist_session_store(session);
+        broadcast_chat_frame(session, &frame, None)?;
         Ok(())
     }
 
@@ -504,9 +477,6 @@ impl Director {
             };
             if session.phase != Phase::Connected {
                 return Err("Комната ещё не подключена".to_owned());
-            }
-            if session.role == Role::Guest && session.link_handle.is_none() {
-                return Err("Соединение с владельцем ещё не установлено".to_owned());
             }
             let room_id = session.room_link.room_id.clone();
             // Local decrypted copy for preview/playback on this device.
@@ -728,29 +698,13 @@ impl Director {
                 let Some(session) = self.session.as_mut() else {
                     return Err("Нет активной комнаты".to_owned());
                 };
-                match session.role {
-                    Role::Owner => owner_remove_member(session, target, flag),
-                    Role::Guest => {
-                        if !session.admins.iter().any(|id| id == &session.member_id) {
-                            return Err("Удалять участников могут только владелец и админы".to_owned());
-                        }
-                        if target == session.member_id || target == session.owner_id || target.is_empty() {
-                            return Err("Этого участника нельзя удалить".to_owned());
-                        }
-                        let bytes = serde_json::to_vec(&LinkMessage::AdminAction {
-                            v: PROTOCOL_VERSION,
-                            action: crate::rooms::protocol::AdminAction::RemoveMember {
-                                member_id: target.to_owned(),
-                                ban: flag,
-                            },
-                        })
-                        .map_err(|error| error.to_string())?;
-                        let Some(link) = session.link_handle.as_ref() else {
-                            return Err("Соединение с владельцем ещё не установлено".to_owned());
-                        };
-                        link.send(bytes).map_err(err_text)
-                    }
+                if !can_moderate(session) {
+                    return Err("Удалять участников могут только владелец и админы".to_owned());
                 }
+                if session.phase != Phase::Connected {
+                    return Err("Комната ещё не подключена".to_owned());
+                }
+                moderate_remove_member(session, target, flag)
             }
             "set_admin" => {
                 let Some(session) = self.session.as_mut() else {
@@ -762,7 +716,7 @@ impl Director {
                 if target.is_empty() || target == session.member_id {
                     return Err("Нельзя изменить роль владельца".to_owned());
                 }
-                if !session.guest_links.contains_key(target) {
+                if !session.members.iter().any(|entry| entry.id == target) {
                     return Err("Участник уже не в комнате".to_owned());
                 }
                 session.admins.retain(|id| id != target);
@@ -772,7 +726,7 @@ impl Director {
                 if let Some(store) = session.store.as_mut() {
                     store.data.admins = session.admins.clone();
                 }
-                broadcast_roster(session);
+                broadcast_room_state(session, None);
                 persist_session_store(session);
                 Ok(())
             }
@@ -793,9 +747,7 @@ impl Director {
         let Some(sender_id) = message_sender(session, message_id) else {
             return Err("Сообщение не найдено или уже удалено".to_owned());
         };
-        let is_owner = session.role == Role::Owner;
-        let is_admin = session.admins.iter().any(|id| id == &session.member_id);
-        if !is_owner && !is_admin && sender_id != session.member_id {
+        if !can_moderate(session) && sender_id != session.member_id {
             return Err("Нельзя удалить чужое сообщение".to_owned());
         }
         // Deleting an attachment that is still uploading cancels the upload.
@@ -851,9 +803,13 @@ impl Director {
             return Ok(());
         };
         if session.phase == Phase::Connected {
-            let bye = bye_bytes("Владелец удалил комнату");
-            for state in session.guest_links.values() {
-                state.link.send_then_close(bye.clone());
+            let bytes = serde_json::to_vec(&LinkMessage::Removed {
+                v: PROTOCOL_VERSION,
+                reason: "Владелец удалил комнату".to_owned(),
+            })
+            .unwrap_or_default();
+            for state in session.peer_links.values() {
+                state.link.send_then_close(bytes.clone());
             }
         }
         drop(session);
@@ -863,8 +819,11 @@ impl Director {
         Ok(())
     }
 
+    /// Explicitly hand the owner role to another participant. Unlike the old
+    /// hub migration this does not move any links: the room is already a mesh,
+    /// only the owner flag changes and the old owner stays as a participant.
     fn transfer_owner(&mut self, target: &str) -> Result<(), String> {
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.as_mut() else {
             return Err("Нет активной комнаты".to_owned());
         };
         if session.role != Role::Owner || session.phase != Phase::Connected {
@@ -873,93 +832,66 @@ impl Director {
         if target.is_empty() || target == session.member_id {
             return Err("Нельзя передать комнату самому себе".to_owned());
         }
-        if !session.guest_links.contains_key(target) {
+        if !session.peer_links.contains_key(target) {
             return Err("Участник уже не в комнате".to_owned());
         }
-        self.finish_owner_exit(Some(target))
-    }
-
-    /// Owner leaves: hand the hub over to an admin/guest (if anyone is in the
-    /// room) so the room keeps working without the owner, wipe local history
-    /// and turn this device's saved room into a guest entry for later return.
-    fn finish_owner_exit(&mut self, preferred: Option<&str>) -> Result<(), String> {
-        for (_, handle) in self.uploads.drain() {
-            handle.abort();
-        }
-        let Some(mut session) = self.session.take() else {
-            return Ok(());
+        let Some(new_owner_nickname) = session
+            .members
+            .iter()
+            .find(|entry| entry.id == target)
+            .map(|entry| entry.nickname.clone())
+        else {
+            return Err("Участник уже не в комнате".to_owned());
         };
-        if session.role != Role::Owner {
-            self.session = Some(session);
-            return Err("Передать комнату может только владелец".to_owned());
+        let message = LinkMessage::OwnerChanged {
+            v: PROTOCOL_VERSION,
+            owner_id: target.to_owned(),
+            owner_nickname: new_owner_nickname.clone(),
+        };
+        for state in session.peer_links.values() {
+            let _ = send_link_message(&state.link, &message);
         }
-        let mut transferred = false;
-        if session.phase == Phase::Connected && !session.guest_links.is_empty() {
-            let successor = preferred
-                .filter(|id| session.guest_links.contains_key(*id))
-                .map(str::to_owned)
-                .or_else(|| preferred.map(|_| String::new()))
-                .or_else(|| {
-                    session
-                        .guest_links
-                        .keys()
-                        .filter(|id| session.admins.contains(id))
-                        .min()
-                        .cloned()
-                })
-                .or_else(|| session.guest_links.keys().min().cloned());
-            if let Some(successor) = successor
-                && !successor.is_empty()
-                && start_owner_transfer(&mut session, &successor).is_ok()
-            {
-                transferred = true;
-                let old_owner_id = session.member_id.clone();
-                if let Some(store) = session.store.as_mut() {
-                    store.data.role = Role::Guest;
-                    store.data.member_key = old_owner_id.clone();
-                    store.data.member_id = old_owner_id.clone();
-                    if !store.data.own_ids.iter().any(|id| id == &old_owner_id) {
-                        store.data.own_ids.push(old_owner_id.clone());
-                    }
-                    store.data.nickname = session.nickname.clone();
-                    store.data.history.clear();
-                }
-                wipe_media_dir(&session.room_link.room_id);
-                if session.store_persisted {
-                    let _ = persist_session_store(&mut session);
-                }
+        let old_owner_id = session.member_id.clone();
+        set_room_owner(session, Some((target.to_owned(), new_owner_nickname)));
+        session.admins.retain(|id| id != target);
+        session.role = Role::Guest;
+        session.pending.clear();
+        if let Some(store) = session.store.as_mut() {
+            store.data.role = Role::Guest;
+            store.data.owner_id = target.to_owned();
+            store.data.member_id = old_owner_id.clone();
+            if store.data.member_key.trim().is_empty() {
+                store.data.member_key = old_owner_id.clone();
             }
+            store.data.mark_own(&old_owner_id);
+            store.data.admins = session.admins.clone();
         }
-        if !transferred {
-            wipe_local_history(&mut session);
-            if session.store_persisted {
-                let _ = persist_session_store(&mut session);
-            }
-        }
-        drop(session);
+        save_room_state(session);
+        persist_session_store(session);
+        broadcast_room_state(session, None);
         Ok(())
     }
 
     fn disconnect(&mut self) -> Result<(), String> {
-        let Some(is_owner) = self.session.as_ref().map(|session| session.role == Role::Owner) else {
-            return Ok(());
-        };
-        if is_owner {
-            return self.finish_owner_exit(None);
-        }
         for (_, handle) in self.uploads.drain() {
             handle.abort();
         }
         let Some(mut session) = self.session.take() else {
             return Ok(());
         };
-        if session.phase == Phase::Connected
-            && let Some(link) = &session.link_handle
-        {
-            link.send_then_close(bye_bytes("Участник вышел из комнаты"));
+        if session.phase == Phase::Connected {
+            let reason = if session.role == Role::Owner {
+                "Владелец вышел из комнаты — она продолжает работать"
+            } else {
+                "Участник вышел из комнаты"
+            };
+            let bye = bye_bytes(reason);
+            for state in session.peer_links.values() {
+                state.link.send_then_close(bye.clone());
+            }
         }
-        // Tell the owner via VK signaling so pending requests and
-        // approved-but-not-yet-connected members are cleaned up immediately.
+        // Tell every member via VK signaling so links are cleaned up even if
+        // the final link message is lost.
         if !session.room_link.room_id.is_empty()
             && let Some(signal) = &session.signal
         {
@@ -973,6 +905,25 @@ impl Director {
                 &session.room_link.room_id,
                 &payload,
             );
+        }
+        if session.role == Role::Owner {
+            let others_remain = session.members.iter().any(|entry| entry.id != session.member_id);
+            let old_owner_id = session.member_id.clone();
+            if others_remain {
+                // The room lives on without an owner. This device returns as
+                // a regular participant: keep its identity so old messages
+                // stay "mine" and its nickname stays reserved.
+                if let Some(store) = session.store.as_mut() {
+                    store.data.role = Role::Guest;
+                    store.data.owner_id = String::new();
+                    store.data.member_id = old_owner_id.clone();
+                    if store.data.member_key.trim().is_empty() {
+                        store.data.member_key = old_owner_id.clone();
+                    }
+                    store.data.mark_own(&old_owner_id);
+                    store.data.nickname = session.nickname.clone();
+                }
+            }
         }
         // Local history is wiped on exit; credentials and device identity stay
         // so the room can be re-entered by password and history is re-sent by
@@ -993,36 +944,41 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        match (session.role, session.phase) {
-            (Role::Guest, Phase::WaitingApproval) => {
-                // Repeat the sealed JoinRequest until the owner answers:
-                // either side's first custom-data may be lost or sent before
-                // the other side finished connecting to VK signaling.
-                let signal = session.signal.as_ref();
-                let Some(net) = session.guest_net.as_mut() else {
-                    return;
-                };
-                if net.last_sent.elapsed() < RESEND_INTERVAL {
-                    return;
-                }
-                net.last_sent = Instant::now();
-                if let Some(signal) = signal {
-                    let _ = signal.send_custom_data(net.request_blob.clone());
-                }
+        if session.phase == Phase::WaitingApproval {
+            // Repeat the sealed JoinRequest until the admission host answers:
+            // either side's first custom-data may be lost or sent before the
+            // other side finished connecting to VK signaling.
+            let signal = session.signal.as_ref();
+            let Some(net) = session.guest_net.as_mut() else {
+                return;
+            };
+            if net.last_sent.elapsed() < RESEND_INTERVAL {
+                return;
             }
-            (Role::Owner, Phase::Connected) => {
-                // Drop requests from guests that stopped repeating them
-                // (closed the app without sending Leave).
-                let now = unix_ms();
-                let before = session.pending.len();
-                session
-                    .pending
-                    .retain(|request| now.saturating_sub(request.last_seen_ms) < PENDING_TTL_MS);
-                if session.pending.len() != before {
-                    self.publish_ui();
-                }
+            net.last_sent = Instant::now();
+            if let Some(signal) = signal {
+                let _ = signal.send_custom_data(net.request_blob.clone());
             }
-            _ => {}
+            return;
+        }
+        if session.phase != Phase::Connected {
+            return;
+        }
+        // Only the admission host keeps pending requests; all other members
+        // ignore them so an ownerless room elects one deterministic host.
+        let before = session.pending.len();
+        if session.is_approver() {
+            let now = unix_ms();
+            session
+                .pending
+                .retain(|request| now.saturating_sub(request.last_seen_ms) < PENDING_TTL_MS);
+        } else if !session.pending.is_empty() {
+            session.pending.clear();
+        }
+        resend_peer_offers(session);
+        if session.pending.len() != before {
+            let _ = session;
+            self.publish_ui();
         }
     }
 
@@ -1066,26 +1022,38 @@ impl Director {
             Event::SignalingReconnected { generation, result } => {
                 self.on_signaling_reconnected(generation, result)
             }
-            Event::HubAllocated { generation, result } => {
-                self.on_hub_allocated(generation, result)
-            }
-            Event::HubLinkReady {
+            Event::PeerAllocated {
                 generation,
-                guest_id,
+                target_id,
+                result,
+            } => self.on_peer_allocated(generation, target_id, result),
+            Event::PeerLinkReady {
+                generation,
+                peer_id,
+                instance_id,
+                nickname,
+                result,
+            } => self.on_peer_link_ready(generation, peer_id, instance_id, nickname, result),
+            Event::PeerAcceptReady {
+                generation,
+                peer_id,
                 instance_id,
                 nickname,
                 link,
-                owner_relay_addr,
-                guest_relay_addr,
-            } => self.on_hub_link_ready(
+                relay_addr,
+            } => self.on_peer_accept_ready(
                 generation,
-                guest_id,
+                peer_id,
                 instance_id,
                 nickname,
                 link,
-                owner_relay_addr,
-                guest_relay_addr,
+                relay_addr,
             ),
+            Event::PeerAcceptFailed {
+                generation,
+                peer_id,
+                reason,
+            } => self.on_peer_accept_failed(generation, peer_id, reason),
             Event::LinkMessage {
                 generation,
                 link_id,
@@ -1141,6 +1109,11 @@ impl Director {
                     .store
                     .as_ref()
                     .map(|store| store.data.banned.clone())
+                    .unwrap_or_default();
+                session.banned_keys = session
+                    .store
+                    .as_ref()
+                    .map(|store| store.data.banned_keys.clone())
                     .unwrap_or_default();
                 session.nickname_owners = session
                     .store
@@ -1224,7 +1197,7 @@ impl Director {
                     last_sent: Instant::now(),
                 });
                 session.phase = Phase::WaitingApproval;
-                session.status = Some("Заявка отправлена. Ожидание подтверждения владельца…".to_owned());
+                session.status = Some("Заявка отправлена. Ожидание подтверждения…".to_owned());
                 session.error = None;
             }
             Err(reason) => {
@@ -1249,15 +1222,31 @@ impl Director {
         match result {
             Ok(connected) => {
                 let was_connecting = session.phase == Phase::Connecting;
-                session.link_handle = Some(connected.link);
+                let peer_id = connected.peer_id;
+                let is_approver = peer_id == session.approver_id;
+                let instance_id = if is_approver {
+                    session.owner_instance_id.clone()
+                } else {
+                    String::new()
+                };
+                session.peer_links.insert(
+                    peer_id,
+                    PeerLinkState {
+                        instance_id,
+                        member_key: String::new(),
+                        link: connected.link,
+                        last_seq: 0,
+                        approval_blob: String::new(),
+                    },
+                );
                 if was_connecting {
                     session.status =
-                        Some("Соединение с владельцем установлено, загрузка истории…".to_owned());
+                        Some("Соединение установлено, вход в комнату…".to_owned());
                 }
             }
             Err(reason) => {
                 if session.phase == Phase::Connecting {
-                    fail_session(session, format!("Не удалось подключиться к владельцу: {reason}"));
+                    fail_session(session, format!("Не удалось подключиться к комнате: {reason}"));
                 }
             }
         }
@@ -1272,14 +1261,11 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.generation != generation
-            || session.role != Role::Owner
-            || session.phase != Phase::Connected
-        {
+        if session.generation != generation || session.phase != Phase::Connected {
             return;
         }
         let guest_id = ready.guest_id;
-        if session.guest_links.contains_key(&guest_id) {
+        if session.peer_links.contains_key(&guest_id) {
             return;
         }
         let nickname = ready.nickname;
@@ -1294,11 +1280,11 @@ impl Director {
         if let Some(store) = session.store.as_mut() {
             store.data.nickname_owners = session.nickname_owners.clone();
         }
-        session.guest_links.insert(
+        session.peer_links.insert(
             guest_id.clone(),
-            GuestLinkState {
+            PeerLinkState {
                 instance_id: ready.instance_id,
-                relay_addr: ready.guest_relay_addr,
+                member_key: ready.member_key.trim().to_owned(),
                 link: ready.link,
                 last_seq: 0,
                 approval_blob: ready.approval_blob,
@@ -1309,39 +1295,44 @@ impl Director {
             store.data.known_names = session.known_names.clone();
         }
         session.members.retain(|entry| entry.id != guest_id);
+        let is_owner_entry = session
+            .has_owner()
+            && session.owner_id == guest_id;
         session.members.push(RosterEntry {
             id: guest_id.clone(),
             nickname,
-            is_owner: false,
+            is_owner: is_owner_entry,
         });
-
+        // The Welcome carries the real owner of the room (empty when the room
+        // is ownerless and this member was admitted by the elected host).
+        let (owner_id, owner_nickname) = if session.role == Role::Owner {
+            (session.member_id.clone(), session.nickname.clone())
+        } else {
+            (session.owner_id.clone(), session.owner_nickname.clone())
+        };
         let welcome = LinkMessage::Welcome {
             v: PROTOCOL_VERSION,
             room_id: session.room_link.room_id.clone(),
             you_id: guest_id.clone(),
-            owner_id: session.owner_id.clone(),
-            owner_nickname: session.owner_nickname.clone(),
+            owner_id,
+            owner_nickname,
             roster: session.members.clone(),
             known_names: session.known_names.clone(),
             admins: session.admins.clone(),
+            banned: session.banned.clone(),
+            banned_keys: session.banned_keys.clone(),
+            nickname_owners: session.nickname_owners.clone(),
         };
         let history = session
             .store
             .as_ref()
             .map(|store| store.data.history.clone())
             .unwrap_or_default();
-        if let Some(state) = session.guest_links.get(&guest_id) {
+        if let Some(state) = session.peer_links.get(&guest_id) {
             let _ = send_link_message(&state.link, &welcome);
             send_history(&state.link, history);
         }
-        let roster_message = LinkMessage::Roster {
-            v: PROTOCOL_VERSION,
-            roster: session.members.clone(),
-            admins: session.admins.clone(),
-        };
-        for state in session.guest_links.values() {
-            let _ = send_link_message(&state.link, &roster_message);
-        }
+        broadcast_room_state(session, Some(&guest_id));
         session.status = None;
         persist_session_store(session);
     }
@@ -1350,10 +1341,7 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.generation != generation
-            || session.role != Role::Owner
-            || session.phase != Phase::Connected
-        {
+        if session.generation != generation || session.phase != Phase::Connected {
             return;
         }
         session.status = Some(format!("Не удалось подключить участника: {reason}"));
@@ -1407,13 +1395,12 @@ impl Director {
         }
         enum Parsed {
             None,
-            OwnerJoin(SignalPayload),
-            OwnerLeave(String),
-            OwnerHubJoin(SignalPayload),
+            Join(SignalPayload),
+            Leave(String),
+            PeerJoin(SignalPayload),
+            PeerReady(SignalPayload),
             GuestApproved(SignalPayload),
             GuestRejected { instance_id: String, reason: String },
-            GuestHubOffer(SignalPayload),
-            GuestHubReady(SignalPayload),
         }
 
         let parsed = {
@@ -1426,54 +1413,51 @@ impl Director {
             let usable = match (session.role, session.phase) {
                 (Role::Owner, Phase::Connected) => true,
                 (Role::Guest, Phase::WaitingApproval) => true,
-                (Role::Guest, Phase::Connected) | (Role::Guest, Phase::Connecting) => true,
+                (Role::Guest, Phase::Connecting) | (Role::Guest, Phase::Connected) => true,
                 _ => false,
             };
             if !usable {
                 return;
             }
+            let approver = session.is_approver();
             let payload = open_signal(&session.password_key, &session.room_link.room_id, &blob)
                 .ok()
                 .and_then(|plain| serde_json::from_slice::<SignalPayload>(&plain).ok());
-            match (session.role, payload) {
-                (Role::Owner, Some(payload @ SignalPayload::JoinRequest { .. })) => {
-                    Parsed::OwnerJoin(payload)
+            match (session.role, session.phase, payload) {
+                (_, _, Some(payload @ SignalPayload::JoinRequest { .. })) if approver => {
+                    Parsed::Join(payload)
                 }
-                (Role::Owner, Some(SignalPayload::Leave { instance_id, .. })) => {
-                    Parsed::OwnerLeave(instance_id)
+                (_, Phase::Connected, Some(SignalPayload::Leave { instance_id, .. })) => {
+                    Parsed::Leave(instance_id)
                 }
-                (Role::Owner, Some(payload @ SignalPayload::HubJoin { .. })) => {
-                    Parsed::OwnerHubJoin(payload)
+                (_, Phase::Connected, Some(payload @ SignalPayload::PeerJoin { .. })) => {
+                    Parsed::PeerJoin(payload)
                 }
-                (Role::Guest, Some(payload @ SignalPayload::JoinApproved { .. }))
-                    if session.phase == Phase::WaitingApproval =>
-                {
+                (_, Phase::Connected, Some(payload @ SignalPayload::PeerReady { .. })) => {
+                    Parsed::PeerReady(payload)
+                }
+                (Role::Guest, Phase::WaitingApproval, Some(payload @ SignalPayload::JoinApproved { .. })) => {
                     Parsed::GuestApproved(payload)
                 }
                 (
                     Role::Guest,
+                    Phase::WaitingApproval,
                     Some(SignalPayload::JoinRejected {
                         instance_id,
                         reason,
                         ..
                     }),
-                ) if session.phase == Phase::WaitingApproval => Parsed::GuestRejected {
+                ) => Parsed::GuestRejected {
                     instance_id,
                     reason,
                 },
-                (Role::Guest, Some(payload @ SignalPayload::HubOffer { .. })) => {
-                    Parsed::GuestHubOffer(payload)
-                }
-                (Role::Guest, Some(payload @ SignalPayload::HubReady { .. })) => {
-                    Parsed::GuestHubReady(payload)
-                }
                 _ => Parsed::None,
             }
         };
 
         match parsed {
             Parsed::None => {}
-            Parsed::OwnerJoin(payload) => {
+            Parsed::Join(payload) => {
                 if let SignalPayload::JoinRequest {
                     v,
                     instance_id,
@@ -1484,7 +1468,7 @@ impl Director {
                     member_key,
                 } = payload
                 {
-                    self.owner_join_request(
+                    self.member_join_request(
                         v,
                         instance_id,
                         nickname,
@@ -1495,38 +1479,45 @@ impl Director {
                     );
                 }
             }
-            Parsed::OwnerLeave(instance_id) => self.owner_leave(&instance_id),
-            Parsed::OwnerHubJoin(payload) => {
-                if let SignalPayload::HubJoin {
+            Parsed::Leave(instance_id) => self.member_leave(&instance_id),
+            Parsed::PeerJoin(payload) => {
+                if let SignalPayload::PeerJoin {
                     v,
-                    guest_id,
-                    instance_id,
+                    from_id,
+                    from_instance_id,
                     nickname,
+                    to_id,
                     relay_addr,
                 } = payload
                 {
-                    self.owner_accept_hub_join(v, guest_id, instance_id, nickname, relay_addr);
+                    self.on_peer_join(
+                        v,
+                        from_id,
+                        from_instance_id,
+                        nickname,
+                        to_id,
+                        relay_addr,
+                    );
                 }
             }
-            Parsed::GuestHubOffer(payload) => {
-                if let SignalPayload::HubOffer {
+            Parsed::PeerReady(payload) => {
+                if let SignalPayload::PeerReady {
                     v,
-                    owner_id,
-                    owner_nickname,
-                    owner_instance_id,
+                    from_id,
+                    from_instance_id,
+                    nickname,
+                    to_id,
+                    relay_addr,
                 } = payload
                 {
-                    self.guest_migrate_to_hub(v, owner_id, owner_nickname, owner_instance_id);
-                }
-            }
-            Parsed::GuestHubReady(payload) => {
-                if let SignalPayload::HubReady {
-                    v,
-                    guest_id,
-                    owner_relay_addr,
-                } = payload
-                {
-                    self.guest_hub_ready(v, guest_id, owner_relay_addr);
+                    self.on_peer_ready(
+                        v,
+                        from_id,
+                        from_instance_id,
+                        nickname,
+                        to_id,
+                        relay_addr,
+                    );
                 }
             }
             Parsed::GuestApproved(payload) => {
@@ -1574,9 +1565,7 @@ impl Director {
             }
             if matches!(session.phase, Phase::Connected | Phase::WaitingApproval) {
                 session.signal = None;
-                if session.role == Role::Owner {
-                    session.pending.clear();
-                }
+                session.pending.clear();
                 if !session.signaling_reconnecting
                     && let Some(call) = session.call.clone()
                 {
@@ -1621,12 +1610,13 @@ impl Director {
                         if session.status.as_deref() == Some("Переподключение к VK-сигналингу…") {
                             session.status = None;
                         }
-                        if session.role == Role::Owner {
+                        if session.role == Role::Owner && session.has_owner() {
                             if session.claim_started_at_ms == 0 {
                                 session.claim_started_at_ms = unix_ms();
                             }
                             send_owner_claim(session, true);
                         }
+                        resend_peer_offers(session);
                     }
                     Phase::WaitingApproval => {
                         if let (Some(signal), Some(net)) =
@@ -1648,263 +1638,330 @@ impl Director {
         }
     }
 
-    fn owner_accept_hub_join(
+    // -----------------------------------------------------------------------
+    // Mesh link setup handlers
+    // -----------------------------------------------------------------------
+
+    fn on_peer_ready(
         &mut self,
         v: u8,
-        guest_id: String,
-        instance_id: String,
+        from_id: String,
+        from_instance_id: String,
         nickname: String,
+        to_id: String,
         relay_addr: String,
     ) {
-        if v != PROTOCOL_VERSION || guest_id.is_empty() || instance_id.is_empty() {
+        if v != PROTOCOL_VERSION || from_id.is_empty() || to_id != self.session_member_id() {
             return;
         }
-        let Ok(guest_relay_addr) = relay_addr.parse::<SocketAddr>() else {
+        let Ok(peer_relay) = relay_addr.parse::<SocketAddr>() else {
             return;
         };
-        if guest_relay_addr.port() == 0 || guest_relay_addr.ip().is_unspecified() {
-            return;
-        }
-        let Ok(nickname) = normalize_nickname(&nickname) else {
-            return;
-        };
-        let tx = self.tx.clone();
-        let job = {
-            let Some(session) = self.session.as_mut() else {
-                return;
-            };
-            if session.role != Role::Owner || session.phase != Phase::Connected {
-                return;
-            }
-            if session.guest_links.contains_key(&guest_id)
-                || !session.members.iter().any(|member| member.id == guest_id)
-            {
-                return;
-            }
-            let Some(turn) = session.turn.clone() else {
-                return;
-            };
-            let Some(signal) = session.signal.clone() else {
-                return;
-            };
-            session
-                .known_names
-                .entry(guest_id.clone())
-                .or_insert_with(|| nickname.clone());
-            HubAcceptJob {
-                generation: session.generation,
-                guest_id,
-                instance_id,
-                nickname,
-                guest_relay_addr,
-                room_id: session.room_link.room_id.clone(),
-                room_key: session.room_key,
-                password_key: session.password_key,
-                owner_id: session.owner_id.clone(),
-                turn,
-                signal,
-            }
-        };
-        tokio::spawn(run_hub_accept(job, tx));
-    }
-
-    fn guest_migrate_to_hub(
-        &mut self,
-        v: u8,
-        owner_id: String,
-        owner_nickname: String,
-        owner_instance_id: String,
-    ) {
-        if v != PROTOCOL_VERSION || owner_id.is_empty() {
+        if peer_relay.port() == 0 || peer_relay.ip().is_unspecified() {
             return;
         }
         let tx = self.tx.clone();
-        let job = {
-            let Some(session) = self.session.as_mut() else {
-                return;
-            };
-            if session.role != Role::Guest
-                || !matches!(session.phase, Phase::Connected | Phase::Connecting)
-            {
-                return;
-            }
-            if session.owner_id == owner_id {
-                return;
-            }
-            let Some(turn) = session.turn.clone() else {
-                return;
-            };
-            session.owner_id = owner_id;
-            session.owner_nickname = owner_nickname;
-            session.owner_instance_id = owner_instance_id;
-            session.migrating = true;
-            session.phase = Phase::Connecting;
-            session.status = Some("Переход к новому владельцу…".to_owned());
-            session.hub_allocation = None;
-            if let Some(link) = session.link_handle.take() {
-                link.shutdown();
-            }
-            session.guest_net = None;
-            (session.generation, turn)
+        let Some(session) = self.session.as_mut() else {
+            return;
         };
-        tokio::spawn(run_guest_hub_allocate(job.0, job.1, tx));
+        if session.phase != Phase::Connected {
+            return;
+        }
+        if session.peer_links.contains_key(&from_id) {
+            return;
+        }
+        let Some(offer) = session.peer_offers.remove(&from_id) else {
+            return;
+        };
+        let Some(allocation) = offer.allocation else {
+            return;
+        };
+        if !session.members.iter().any(|entry| entry.id == from_id) {
+            session.members.push(RosterEntry {
+                id: from_id.clone(),
+                nickname: nickname.clone(),
+                is_owner: false,
+            });
+        }
+        session.known_names.insert(from_id.clone(), nickname.clone());
+        let keys = link_keys_for_guest(&session.room_key, &session.member_id, &from_id);
+        tokio::spawn(run_peer_connect(
+            session.generation,
+            from_id,
+            from_instance_id,
+            nickname,
+            allocation,
+            peer_relay,
+            keys,
+            tx,
+        ));
     }
 
-    fn on_hub_allocated(
+    fn on_peer_allocated(
         &mut self,
         generation: u64,
+        target_id: String,
         result: Result<(Arc<TurnAllocation>, SocketAddr), String>,
     ) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.generation != generation || session.role != Role::Guest || !session.migrating {
+        if session.generation != generation || session.phase != Phase::Connected {
             return;
         }
         match result {
             Ok((allocation, relay_addr)) => {
-                let payload = SignalPayload::HubJoin {
-                    v: PROTOCOL_VERSION,
-                    guest_id: session.member_id.clone(),
-                    instance_id: session.instance_id.clone(),
-                    nickname: session.nickname.clone(),
-                    relay_addr: relay_addr.to_string(),
+                let Some(offer) = session.peer_offers.get_mut(&target_id) else {
+                    return;
                 };
-                if let Some(signal) = session.signal.as_ref() {
-                    let _ = send_signal_payload(
-                        signal,
-                        &session.password_key,
-                        &session.room_link.room_id,
-                        &payload,
-                    );
-                }
-                session.hub_allocation = Some((allocation, relay_addr));
+                offer.allocation = Some(allocation);
+                offer.relay_addr = Some(relay_addr);
+                send_peer_join(session, &target_id);
             }
             Err(reason) => {
-                fail_session(
-                    session,
-                    format!("Не удалось перейти к новому владельцу: {reason}"),
+                crate::log_error!(
+                    "[chat] не удалось выделить релей для связи с {target_id}: {reason}"
                 );
+                session.peer_offers.remove(&target_id);
             }
         }
     }
 
-    fn guest_hub_ready(&mut self, v: u8, guest_id: String, owner_relay_addr: String) {
-        if v != PROTOCOL_VERSION {
+    fn on_peer_link_ready(
+        &mut self,
+        generation: u64,
+        peer_id: String,
+        instance_id: String,
+        nickname: String,
+        result: Result<GuestConnected, String>,
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.generation != generation || session.phase != Phase::Connected {
+            if let Ok(connected) = result {
+                connected.link.shutdown();
+            }
             return;
         }
-        let tx = self.tx.clone();
-        let job = {
-            let Some(session) = self.session.as_mut() else {
-                return;
-            };
-            if session.role != Role::Guest
-                || !session.migrating
-                || session.member_id != guest_id
-            {
-                return;
+        match result {
+            Ok(connected) => {
+                if session.peer_links.contains_key(&peer_id) {
+                    connected.link.shutdown();
+                    return;
+                }
+                let member_key = session
+                    .nickname_owners
+                    .get(&nickname.trim().to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                session
+                    .known_names
+                    .insert(peer_id.clone(), nickname.clone());
+                if !session.members.iter().any(|entry| entry.id == peer_id) {
+                    session.members.push(RosterEntry {
+                        id: peer_id.clone(),
+                        nickname,
+                        is_owner: false,
+                    });
+                }
+                session.peer_links.insert(
+                    peer_id,
+                    PeerLinkState {
+                        instance_id,
+                        member_key,
+                        link: connected.link,
+                        last_seq: 0,
+                        approval_blob: String::new(),
+                    },
+                );
+                session.refresh_peer_keys();
+                broadcast_room_state(session, None);
+                persist_session_store(session);
             }
-            let Ok(owner_relay) = owner_relay_addr.parse::<SocketAddr>() else {
-                return;
-            };
-            let Some((allocation, _)) = session.hub_allocation.take() else {
-                return;
-            };
-            let keys =
-                link_keys_for_guest(&session.room_key, &session.member_id, &session.owner_id);
-            (session.generation, allocation, owner_relay, keys)
-        };
-        tokio::spawn(run_guest_hub_connect(job.0, job.1, job.2, job.3, tx));
+            Err(reason) => {
+                crate::log_error!("[chat] не удалось установить связь с {peer_id}: {reason}");
+                session.status =
+                    Some("Не удалось установить прямую связь с участником".to_owned());
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_hub_link_ready(
+    fn on_peer_join(
+        &mut self,
+        v: u8,
+        from_id: String,
+        from_instance_id: String,
+        nickname: String,
+        to_id: String,
+        relay_addr: String,
+    ) {
+        if v != PROTOCOL_VERSION
+            || from_id.is_empty()
+            || from_id.len() > 128
+            || from_instance_id.is_empty()
+            || from_instance_id.len() > MAX_INSTANCE_ID_LEN
+        {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.phase != Phase::Connected
+            || to_id != session.member_id
+            || from_id == session.member_id
+        {
+            return;
+        }
+        let Ok(joiner_relay) = relay_addr.parse::<SocketAddr>() else {
+            return;
+        };
+        if joiner_relay.port() == 0 || joiner_relay.ip().is_unspecified() {
+            return;
+        }
+        let Ok(nickname) = normalize_nickname(&nickname) else {
+            return;
+        };
+        let wanted = normalized_nickname(&nickname);
+        if session.banned.iter().any(|item| item == &wanted) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.peer_links.contains_key(&from_id)
+            || session.peer_accepting.contains_key(&from_id)
+        {
+            return;
+        }
+        let is_new_member = !session.members.iter().any(|entry| entry.id == from_id);
+        if is_new_member {
+            if session.members.len() >= MAX_MEMBERS {
+                return;
+            }
+            session.members.push(RosterEntry {
+                id: from_id.clone(),
+                nickname: nickname.clone(),
+                is_owner: false,
+            });
+        }
+        session
+            .known_names
+            .insert(from_id.clone(), nickname.clone());
+        let Some(turn) = session.turn.clone() else {
+            return;
+        };
+        let Some(signal) = session.signal.clone() else {
+            return;
+        };
+        session.peer_accepting.insert(
+            from_id.clone(),
+            PeerAccepting {
+                instance_id: from_instance_id.clone(),
+            },
+        );
+        let job = PeerAcceptJob {
+            generation: session.generation,
+            joiner_id: from_id,
+            joiner_instance_id: from_instance_id,
+            joiner_nickname: nickname,
+            joiner_relay_addr: joiner_relay,
+            self_id: session.member_id.clone(),
+            self_instance_id: session.instance_id.clone(),
+            self_nickname: session.nickname.clone(),
+            room_id: session.room_link.room_id.clone(),
+            room_key: session.room_key,
+            password_key: session.password_key,
+            turn,
+            signal,
+        };
+        tokio::spawn(run_peer_accept(job, tx));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_peer_accept_ready(
         &mut self,
         generation: u64,
-        guest_id: String,
+        peer_id: String,
         instance_id: String,
         nickname: String,
         link: LinkHandle,
-        _owner_relay_addr: SocketAddr,
-        guest_relay_addr: SocketAddr,
+        _relay_addr: SocketAddr,
     ) {
         let Some(session) = self.session.as_mut() else {
             link.shutdown();
             return;
         };
-        if session.generation != generation
-            || session.role != Role::Owner
-            || session.phase != Phase::Connected
-        {
+        if session.generation != generation || session.phase != Phase::Connected {
             link.shutdown();
             return;
         }
-        if session.guest_links.contains_key(&guest_id) {
+        session.peer_accepting.remove(&peer_id);
+        if session.peer_links.contains_key(&peer_id) {
             link.shutdown();
             return;
         }
+        let member_key = session
+            .nickname_owners
+            .get(&nickname.trim().to_lowercase())
+            .cloned()
+            .unwrap_or_default();
         session
             .known_names
-            .insert(guest_id.clone(), nickname.clone());
-        if !session.members.iter().any(|member| member.id == guest_id) {
+            .insert(peer_id.clone(), nickname.clone());
+        if !session.members.iter().any(|entry| entry.id == peer_id) {
             session.members.push(RosterEntry {
-                id: guest_id.clone(),
+                id: peer_id.clone(),
                 nickname,
                 is_owner: false,
             });
         }
-        session.guest_links.insert(
-            guest_id.clone(),
-            GuestLinkState {
+        session.peer_links.insert(
+            peer_id,
+            PeerLinkState {
                 instance_id,
-                relay_addr: guest_relay_addr,
-                link: link.clone(),
+                member_key,
+                link,
                 last_seq: 0,
                 approval_blob: String::new(),
             },
         );
-        let welcome = LinkMessage::Welcome {
-            v: PROTOCOL_VERSION,
-            room_id: session.room_link.room_id.clone(),
-            you_id: guest_id,
-            owner_id: session.owner_id.clone(),
-            owner_nickname: session.owner_nickname.clone(),
-            roster: session.members.clone(),
-            known_names: session.known_names.clone(),
-            admins: session.admins.clone(),
-        };
-        let _ = send_link_message(&link, &welcome);
-        let roster = LinkMessage::Roster {
-            v: PROTOCOL_VERSION,
-            roster: session.members.clone(),
-            admins: session.admins.clone(),
-        };
-        for state in session.guest_links.values() {
-            let _ = send_link_message(&state.link, &roster);
-        }
+        session.refresh_peer_keys();
+        broadcast_room_state(session, None);
         persist_session_store(session);
     }
 
-    fn on_link_message(&mut self, generation: u64, link_id: String, bytes: Vec<u8>) {
+    fn on_peer_accept_failed(&mut self, generation: u64, peer_id: String, _reason: String) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
         if session.generation != generation {
             return;
         }
-        match (session.role, session.phase) {
-            (Role::Owner, Phase::Connected) => {
-                owner_on_link_message(session, &link_id, &bytes);
+        session.peer_accepting.remove(&peer_id);
+    }
+
+    fn on_link_message(&mut self, generation: u64, link_id: String, bytes: Vec<u8>) {
+        let tx = self.tx.clone();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.generation != generation {
+            return;
+        }
+        match session_on_link_message(session, &link_id, &bytes) {
+            LinkOutcome::Continue => {}
+            LinkOutcome::Joined => start_mesh_joins(session, &tx),
+            LinkOutcome::End(reason) => {
+                let reason = if reason.trim().is_empty() {
+                    "Комната закрыта".to_owned()
+                } else {
+                    reason
+                };
+                fail_session(session, reason);
             }
-            (Role::Guest, Phase::Connecting) | (Role::Guest, Phase::Connected) => {
-                if link_id != LINK_OWNER_ID {
-                    return;
-                }
-                if let GuestOutcome::End(reason) = guest_on_link_message(session, &bytes) {
-                    fail_session(session, reason);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1915,29 +1972,33 @@ impl Director {
         if session.generation != generation {
             return;
         }
-        match (session.role, session.phase) {
-            (Role::Owner, Phase::Connected) => {
-                if session.guest_links.contains_key(&link_id) {
-                    crate::log_error!("[chat] связь с участником {link_id} потеряна: {reason}");
-                    owner_remove_guest(session, &link_id);
-                }
+        if session.phase == Phase::Connecting
+            && session.role == Role::Guest
+            && link_id == session.approver_id
+        {
+            fail_session(session, format!("Не удалось подключиться к комнате: {reason}"));
+            return;
+        }
+        if session.phase == Phase::Connected && session.peer_links.contains_key(&link_id) {
+            // A broken direct link is not proof that the participant left the
+            // room: drop only our link and keep the roster unchanged so one
+            // bad connection cannot evict a member from everyone's list.
+            // Graceful exits are announced by Bye/Leave and remove the peer.
+            crate::log_error!("[chat] связь с участником {link_id} потеряна: {reason}");
+            if let Some(state) = session.peer_links.remove(&link_id) {
+                state.link.shutdown();
             }
-            (Role::Guest, Phase::Connecting) | (Role::Guest, Phase::Connected) => {
-                if link_id == LINK_OWNER_ID {
-                    fail_session(session, format!("Соединение с владельцем потеряно: {reason}"));
-                }
-            }
-            _ => {}
+            session.peer_offers.remove(&link_id);
+            session.peer_accepting.remove(&link_id);
         }
     }
 
     // -----------------------------------------------------------------------
-    // Owner-side signaling/link handlers
+    // Mesh signaling handlers
     // -----------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    fn owner_join_request(
+    fn member_join_request(
         &mut self,
         v: u8,
         instance_id: String,
@@ -1968,11 +2029,13 @@ impl Director {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.role != Role::Owner || session.phase != Phase::Connected {
+        if !session.is_approver() {
             return;
         }
-        let wanted_nick = nickname.trim().to_lowercase();
-        if session.banned.iter().any(|item| item == &wanted_nick) {
+        let wanted_nick = normalized_nickname(&nickname);
+        let banned_key = !member_key.trim().is_empty()
+            && session.banned_keys.iter().any(|key| key == member_key.trim());
+        if banned_key || session.banned.iter().any(|item| item == &wanted_nick) {
             if let Some(signal) = &session.signal {
                 let payload = SignalPayload::JoinRejected {
                     v: PROTOCOL_VERSION,
@@ -1988,13 +2051,13 @@ impl Director {
             }
             return;
         }
-        // The guest repeats its request until it receives JoinApproved. If it
+        // The joiner repeats its request until it receives JoinApproved. If it
         // is already an approved member, the approval was probably lost in VK
         // signaling: send it again.
         if let Some(existing) = session
-            .guest_links
+            .peer_links
             .values()
-            .find(|state| state.instance_id == instance_id)
+            .find(|state| state.instance_id == instance_id && !state.approval_blob.is_empty())
         {
             if let Some(signal) = &session.signal {
                 let _ = signal.send_custom_data(existing.approval_blob.clone());
@@ -2064,8 +2127,7 @@ impl Director {
             }
             return;
         }
-        // Room owner counts toward MAX_MEMBERS as well.
-        if 1 + session.guest_links.len() + session.pending.len() >= MAX_MEMBERS {
+        if session.members.len() + session.pending.len() >= MAX_MEMBERS {
             if let Some(signal) = &session.signal {
                 let payload = SignalPayload::JoinRejected {
                     v: PROTOCOL_VERSION,
@@ -2092,24 +2154,47 @@ impl Director {
         });
     }
 
-    fn owner_leave(&mut self, instance_id: &str) {
+    fn member_leave(&mut self, instance_id: &str) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.role != Role::Owner || session.phase != Phase::Connected {
+        if session.phase != Phase::Connected {
             return;
         }
         session
             .pending
             .retain(|request| request.instance_id != instance_id);
-        let guest_id = session
-            .guest_links
+        let peer_id = session
+            .peer_links
             .iter()
             .find(|(_, state)| state.instance_id == instance_id)
-            .map(|(guest_id, _)| guest_id.clone());
-        if let Some(guest_id) = guest_id {
-            owner_remove_guest(session, &guest_id);
+            .map(|(peer_id, _)| peer_id.clone());
+        if let Some(peer_id) = peer_id {
+            remove_peer(session, &peer_id, true);
+            return;
         }
+        let accepting = session
+            .peer_accepting
+            .iter()
+            .find(|(_, state)| state.instance_id == instance_id)
+            .map(|(peer_id, _)| peer_id.clone());
+        if let Some(peer_id) = accepting {
+            session.peer_accepting.remove(&peer_id);
+            if !session.peer_links.contains_key(&peer_id)
+                && session.members.iter().any(|entry| entry.id == peer_id)
+            {
+                session.members.retain(|entry| entry.id != peer_id);
+                broadcast_room_state(session, None);
+                persist_session_store(session);
+            }
+        }
+    }
+
+    fn session_member_id(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|session| session.member_id.clone())
+            .unwrap_or_default()
     }
 
     // -----------------------------------------------------------------------
@@ -2169,18 +2254,20 @@ impl Director {
         };
 
         session.member_id = guest_id.clone();
+        session.approver_id = owner_id.clone();
         session.owner_id = owner_id.clone();
         session.owner_nickname = owner_nickname;
         session.owner_instance_id = owner_instance_id;
         session.room_key = room_key;
         session.owner_relay = Some(owner_relay);
         session.phase = Phase::Connecting;
-        session.status = Some("Подтверждение получено, подключение к владельцу…".to_owned());
+        session.status = Some("Подтверждение получено, подключение к комнате…".to_owned());
         session.error = None;
 
         let keys = link_keys_for_guest(&room_key, &guest_id, &owner_id);
         let job = GuestConnectJob {
             generation: session.generation,
+            link_id: owner_id.clone(),
             allocation: net.allocation.clone(),
             owner_relay_addr: owner_relay,
             keys,
@@ -2199,48 +2286,726 @@ impl Director {
             return;
         }
         let reason = if reason.trim().is_empty() {
-            "Владелец отклонил заявку".to_owned()
+            "Заявка отклонена".to_owned()
         } else {
             reason.to_owned()
         };
         fail_session(session, reason);
     }
+
 }
 
 // ---------------------------------------------------------------------------
-// Owner-side link message handling
+// Mesh link message handling
 // ---------------------------------------------------------------------------
 
-fn owner_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[u8]) {
+fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[u8]) -> LinkOutcome {
     let Ok(message) = serde_json::from_slice::<LinkMessage>(bytes) else {
-        return;
+        return LinkOutcome::Continue;
     };
     match message {
-        LinkMessage::Chat { v, frame } => {
-            if v == PROTOCOL_VERSION {
-                owner_on_chat(session, link_id, frame);
+        LinkMessage::Welcome {
+            v,
+            room_id,
+            you_id,
+            owner_id,
+            owner_nickname,
+            roster,
+            known_names,
+            admins,
+            banned,
+            banned_keys,
+            nickname_owners,
+        } => {
+            if v != PROTOCOL_VERSION
+                || session.role != Role::Guest
+                || link_id != session.approver_id
+            {
+                return LinkOutcome::Continue;
+            }
+            if guest_on_welcome(
+                session,
+                v,
+                room_id,
+                you_id,
+                owner_id,
+                owner_nickname,
+                roster,
+                known_names,
+                admins,
+                banned,
+                banned_keys,
+                nickname_owners,
+            ) {
+                LinkOutcome::Joined
+            } else {
+                LinkOutcome::Continue
             }
         }
-        LinkMessage::Bye { .. } => {
-            if session.guest_links.contains_key(link_id) {
-                owner_remove_guest(session, link_id);
+        LinkMessage::History { v, frames, done } => {
+            if session.role == Role::Guest && link_id == session.approver_id {
+                guest_on_history(session, v, frames, done);
             }
+            LinkOutcome::Continue
+        }
+        LinkMessage::Roster {
+            v,
+            roster,
+            admins,
+            owner_id,
+            banned,
+            banned_keys,
+            nickname_owners,
+        } => {
+            if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
+                apply_room_state(
+                    session,
+                    roster,
+                    admins,
+                    owner_id,
+                    banned,
+                    banned_keys,
+                    nickname_owners,
+                );
+            }
+            LinkOutcome::Continue
+        }
+        LinkMessage::Chat { v, frame } => {
+            if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
+                peer_on_chat(session, link_id, frame);
+            }
+            LinkOutcome::Continue
         }
         LinkMessage::AdminAction { v, action } => {
-            if v == PROTOCOL_VERSION
-                && session.role == Role::Owner
-                && session.admins.iter().any(|id| id == link_id)
+            if v != PROTOCOL_VERSION || session.phase != Phase::Connected {
+                return LinkOutcome::Continue;
+            }
+            handle_incoming_admin_action(session, link_id, action)
+        }
+        LinkMessage::OwnerChanged {
+            v,
+            owner_id,
+            owner_nickname,
+        } => {
+            if v == PROTOCOL_VERSION && session.phase == Phase::Connected {
+                apply_owner_changed(session, link_id, owner_id, owner_nickname);
+            }
+            LinkOutcome::Continue
+        }
+        LinkMessage::Removed { v, reason } => {
+            if v != PROTOCOL_VERSION {
+                return LinkOutcome::Continue;
+            }
+            LinkOutcome::End(if reason.trim().is_empty() {
+                "Вас удалили из комнаты".to_owned()
+            } else {
+                reason
+            })
+        }
+        LinkMessage::Bye { reason, .. } => {
+            if session.phase == Phase::Connecting && link_id == session.approver_id {
+                return LinkOutcome::End(if reason.trim().is_empty() {
+                    "Комната закрыта".to_owned()
+                } else {
+                    reason
+                });
+            }
+            if session.phase == Phase::Connected && session.peer_links.contains_key(link_id) {
+                remove_peer(session, link_id, true);
+            }
+            LinkOutcome::Continue
+        }
+    }
+}
+
+fn peer_on_chat(session: &mut ActiveSession, link_id: &str, frame: String) {
+    let Ok(decoded) =
+        decode_chat_frame(&session.room_link.room_id, &session.room_key, &frame)
+    else {
+        return;
+    };
+    // The link is mutually authenticated with room-key-derived keys, and the
+    // frame must be sent by exactly that peer.
+    if decoded.sender_id != link_id {
+        return;
+    }
+    if session
+        .store
+        .as_ref()
+        .is_some_and(|store| store.data.is_own(&decoded.sender_id))
+    {
+        return;
+    }
+    if !decoded.deleted_ids.is_empty() {
+        let sender = decoded.sender_id.as_str();
+        let privileged = sender == session.owner_id
+            || session.admins.iter().any(|id| id == sender);
+        let own_only = decoded
+            .deleted_ids
+            .iter()
+            .all(|id| message_sender(session, id).as_deref() == Some(sender));
+        if !privileged && !own_only {
+            return;
+        }
+    }
+    let sequence = decoded.sequence;
+    let Some(state) = session.peer_links.get(link_id) else {
+        return;
+    };
+    if sequence <= state.last_seq {
+        return;
+    }
+    if let Some(state) = session.peer_links.get_mut(link_id) {
+        state.last_seq = sequence;
+    }
+    let outcome = ingest_decoded_frame(session, &frame, decoded, false);
+    if outcome.accepted() && outcome.should_persist() {
+        persist_session_store(session);
+    }
+}
+
+fn handle_incoming_admin_action(
+    session: &mut ActiveSession,
+    sender_id: &str,
+    action: AdminAction,
+) -> LinkOutcome {
+    let privileged = sender_id == session.owner_id
+        || session.admins.iter().any(|id| id == sender_id);
+    if !privileged {
+        return LinkOutcome::Continue;
+    }
+    match action {
+        AdminAction::RemoveMember {
+            member_id,
+            nickname,
+            member_key,
+            ban,
+        } => {
+            if member_id == session.member_id {
+                return LinkOutcome::End(if ban {
+                    "Вы забанены в комнате".to_owned()
+                } else {
+                    "Вас удалили из комнаты".to_owned()
+                });
+            }
+            if sender_id != session.owner_id
+                && session.admins.iter().any(|id| id == &member_id)
             {
-                match action {
-                    crate::rooms::protocol::AdminAction::RemoveMember { member_id, ban } => {
-                        if member_id != session.member_id && member_id != link_id {
-                            let _ = owner_remove_member(session, &member_id, ban);
-                        }
-                    }
+                return LinkOutcome::Continue;
+            }
+            if ban {
+                add_ban(session, &nickname, &member_key);
+            }
+            let reason = if ban {
+                "Вы забанены в комнате"
+            } else {
+                "Вас удалили из комнаты"
+            };
+            if let Some(state) = session.peer_links.remove(&member_id) {
+                state.link.send_then_close(bye_bytes(reason));
+            }
+            session.peer_offers.remove(&member_id);
+            session.peer_accepting.remove(&member_id);
+            session.members.retain(|entry| entry.id != member_id);
+            session.admins.retain(|id| id != &member_id);
+            if session.owner_id == member_id {
+                session.owner_id.clear();
+                session.owner_nickname.clear();
+                for entry in session.members.iter_mut() {
+                    entry.is_owner = false;
                 }
             }
+            save_room_state(session);
+            broadcast_room_state(session, None);
+            persist_session_store(session);
+            LinkOutcome::Continue
         }
-        _ => {}
+    }
+}
+
+fn apply_owner_changed(
+    session: &mut ActiveSession,
+    link_id: &str,
+    owner_id: String,
+    owner_nickname: String,
+) {
+    // Only the current owner may hand ownership over.
+    if session.owner_id.is_empty() || link_id != session.owner_id {
+        return;
+    }
+    if owner_id.is_empty() || !session.members.iter().any(|entry| entry.id == owner_id) {
+        return;
+    }
+    if owner_id == session.member_id {
+        if session.role == Role::Owner {
+            return;
+        }
+        session.role = Role::Owner;
+        session.owner_instance_id = session.instance_id.clone();
+        session.claim_started_at_ms = unix_ms();
+        session.owner_signal_id = None;
+        session.admins.retain(|id| id != &session.member_id);
+        set_room_owner(session, Some((owner_id.clone(), owner_nickname)));
+        if let Some(store) = session.store.as_mut() {
+            store.data.role = Role::Owner;
+            store.data.member_id = owner_id.clone();
+            store.data.owner_id = owner_id;
+            store.data.nickname = session.nickname.clone();
+            store.data.admins = session.admins.clone();
+        }
+        save_room_state(session);
+        persist_session_store(session);
+        send_owner_claim(session, true);
+        broadcast_room_state(session, None);
+    } else {
+        set_room_owner(session, Some((owner_id.clone(), owner_nickname)));
+        session.admins.retain(|id| id != &owner_id);
+        if let Some(store) = session.store.as_mut() {
+            store.data.owner_id = owner_id;
+            store.data.admins = session.admins.clone();
+        }
+        save_room_state(session);
+        persist_session_store(session);
+    }
+}
+
+fn save_room_state(session: &mut ActiveSession) {
+    if let Some(store) = session.store.as_mut() {
+        store.data.owner_id = session.owner_id.clone();
+        store.data.admins = session.admins.clone();
+        store.data.banned = session.banned.clone();
+        store.data.banned_keys = session.banned_keys.clone();
+        store.data.nickname_owners = session.nickname_owners.clone();
+        store.data.known_names = session.known_names.clone();
+    }
+}
+
+fn set_room_owner(session: &mut ActiveSession, owner: Option<(String, String)>) {
+    match owner {
+        Some((id, nickname)) => {
+            let nickname = if nickname.trim().is_empty() {
+                session
+                    .members
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| entry.nickname.clone())
+                    .or_else(|| session.known_names.get(&id).cloned())
+                    .unwrap_or_default()
+            } else {
+                nickname
+            };
+            for entry in session.members.iter_mut() {
+                entry.is_owner = entry.id == id;
+                if entry.id == id && !nickname.is_empty() {
+                    entry.nickname = nickname.clone();
+                }
+            }
+            session.owner_id = id.clone();
+            session.owner_nickname = nickname.clone();
+            if !nickname.is_empty() {
+                session.known_names.insert(id.clone(), nickname);
+            }
+            if let Some(store) = session.store.as_mut() {
+                store.data.owner_id = id;
+                store.data.known_names = session.known_names.clone();
+            }
+        }
+        None => {
+            session.owner_id.clear();
+            session.owner_nickname.clear();
+            for entry in session.members.iter_mut() {
+                entry.is_owner = false;
+            }
+        }
+    }
+}
+
+fn can_moderate(session: &ActiveSession) -> bool {
+    session.role == Role::Owner
+        || session.admins.iter().any(|id| id == &session.member_id)
+}
+
+fn add_ban(session: &mut ActiveSession, nickname: &str, member_key: &str) {
+    let key = normalized_nickname(nickname);
+    if !key.is_empty() && !session.banned.iter().any(|item| item == &key) {
+        session.banned.push(key);
+    }
+    let member_key = member_key.trim();
+    if !member_key.is_empty()
+        && !session.banned_keys.iter().any(|item| item == member_key)
+    {
+        session.banned_keys.push(member_key.to_owned());
+    }
+}
+
+fn broadcast_room_state(session: &ActiveSession, except: Option<&str>) {
+    let owner_id = if session.has_owner() {
+        session.owner_id.clone()
+    } else {
+        String::new()
+    };
+    let message = LinkMessage::Roster {
+        v: PROTOCOL_VERSION,
+        roster: session.members.clone(),
+        admins: session.admins.clone(),
+        owner_id,
+        banned: session.banned.clone(),
+        banned_keys: session.banned_keys.clone(),
+        nickname_owners: session.nickname_owners.clone(),
+    };
+    for (peer_id, state) in session.peer_links.iter() {
+        if except == Some(peer_id.as_str()) {
+            continue;
+        }
+        let _ = send_link_message(&state.link, &message);
+    }
+}
+
+/// Merge a room-state update from a peer into the local session.
+#[allow(clippy::too_many_arguments)]
+fn apply_room_state(
+    session: &mut ActiveSession,
+    roster: Vec<RosterEntry>,
+    admins: Vec<String>,
+    owner_id: String,
+    banned: Vec<String>,
+    banned_keys: Vec<String>,
+    nickname_owners: BTreeMap<String, String>,
+) {
+    if roster.is_empty() {
+        return;
+    }
+    let mut members: Vec<RosterEntry> = Vec::new();
+    for entry in roster {
+        if entry.id.is_empty() || members.iter().any(|known| known.id == entry.id) {
+            continue;
+        }
+        members.push(entry);
+    }
+    if !members.iter().any(|entry| entry.id == session.member_id) {
+        members.push(RosterEntry {
+            id: session.member_id.clone(),
+            nickname: session.nickname.clone(),
+            is_owner: false,
+        });
+    }
+    // A room owner cannot be demoted by a stale roster from a guest.
+    let owner_id = if owner_id.is_empty()
+        && session.role == Role::Owner
+        && session.has_owner()
+        && session.owner_id == session.member_id
+        && members.iter().any(|entry| entry.id == session.member_id)
+    {
+        session.owner_id.clone()
+    } else {
+        owner_id
+    };
+    let has_owner = !owner_id.is_empty()
+        && members.iter().any(|entry| entry.id == owner_id);
+    for entry in members.iter_mut() {
+        entry.is_owner = has_owner && entry.id == owner_id;
+    }
+    // Remove links to peers that are no longer room members.
+    let removed: Vec<String> = session
+        .peer_links
+        .keys()
+        .filter(|id| !members.iter().any(|entry| &entry.id == *id))
+        .cloned()
+        .collect();
+    for peer_id in removed {
+        if let Some(state) = session.peer_links.remove(&peer_id) {
+            state.link.shutdown();
+        }
+    }
+    session
+        .peer_offers
+        .retain(|id, _| members.iter().any(|entry| &entry.id == id));
+    session
+        .peer_accepting
+        .retain(|id, _| members.iter().any(|entry| &entry.id == id));
+    session.members = members;
+    session.admins = admins
+        .into_iter()
+        .filter(|id| session.members.iter().any(|entry| &entry.id == id))
+        .collect();
+    session.admins.dedup();
+    for entry in &session.members {
+        session
+            .known_names
+            .insert(entry.id.clone(), entry.nickname.clone());
+    }
+    for ban in banned {
+        if !session.banned.iter().any(|item| item == &ban) {
+            session.banned.push(ban);
+        }
+    }
+    for key in banned_keys {
+        if !session.banned_keys.iter().any(|item| item == &key) {
+            session.banned_keys.push(key);
+        }
+    }
+    for (nick, key) in nickname_owners {
+        session.nickname_owners.entry(nick).or_insert(key);
+    }
+    if has_owner {
+        let nickname = session
+            .members
+            .iter()
+            .find(|entry| entry.id == owner_id)
+            .map(|entry| entry.nickname.clone())
+            .unwrap_or_default();
+        set_room_owner(session, Some((owner_id.clone(), nickname)));
+    } else {
+        set_room_owner(session, None);
+    }
+    session.refresh_peer_keys();
+    save_room_state(session);
+    persist_session_store(session);
+}
+
+fn remove_peer(session: &mut ActiveSession, peer_id: &str, broadcast: bool) {
+    let mut changed = false;
+    if let Some(state) = session.peer_links.remove(peer_id) {
+        state.link.shutdown();
+        changed = true;
+    }
+    if session.peer_offers.remove(peer_id).is_some() {
+        changed = true;
+    }
+    session.peer_accepting.remove(peer_id);
+    let before = session.members.len();
+    session.members.retain(|entry| entry.id != peer_id);
+    if session.members.len() != before {
+        changed = true;
+    }
+    session.admins.retain(|id| id != peer_id);
+    if session.owner_id == peer_id {
+        session.owner_id.clear();
+        session.owner_nickname.clear();
+        for entry in session.members.iter_mut() {
+            entry.is_owner = false;
+        }
+        changed = true;
+    }
+    if !changed {
+        return;
+    }
+    save_room_state(session);
+    if broadcast {
+        broadcast_room_state(session, None);
+    }
+    if session.store_persisted {
+        persist_session_store(session);
+    }
+}
+
+fn moderate_remove_member(
+    session: &mut ActiveSession,
+    target: &str,
+    ban: bool,
+) -> Result<(), String> {
+    if target.is_empty() || target == session.member_id {
+        return Err("Этого участника нельзя удалить".to_owned());
+    }
+    if target == session.owner_id {
+        return Err("Нельзя удалить владельца комнаты".to_owned());
+    }
+    if session.role != Role::Owner && session.admins.iter().any(|id| id == target) {
+        return Err("Удалять админов может только владелец".to_owned());
+    }
+    if !session.members.iter().any(|entry| entry.id == target) {
+        return Err("Участник уже не в комнате".to_owned());
+    }
+    let nickname = session
+        .known_names
+        .get(target)
+        .cloned()
+        .or_else(|| {
+            session
+                .members
+                .iter()
+                .find(|entry| entry.id == target)
+                .map(|entry| entry.nickname.clone())
+        })
+        .unwrap_or_else(|| target.to_owned());
+    let member_key = session
+        .peer_links
+        .get(target)
+        .map(|state| state.member_key.trim().to_owned())
+        .filter(|key| !key.is_empty())
+        .or_else(|| {
+            session
+                .nickname_owners
+                .get(&normalized_nickname(&nickname))
+                .cloned()
+        })
+        .unwrap_or_default();
+    if ban {
+        add_ban(session, &nickname, &member_key);
+    }
+    let action = LinkMessage::AdminAction {
+        v: PROTOCOL_VERSION,
+        action: AdminAction::RemoveMember {
+            member_id: target.to_owned(),
+            nickname,
+            member_key,
+            ban,
+        },
+    };
+    for state in session.peer_links.values() {
+        let _ = send_link_message(&state.link, &action);
+    }
+    let reason = if ban {
+        "Вы забанены в комнате"
+    } else {
+        "Вас удалили из комнаты"
+    };
+    if let Some(state) = session.peer_links.remove(target) {
+        state.link.send_then_close(bye_bytes(reason));
+    }
+    session.peer_offers.remove(target);
+    session.peer_accepting.remove(target);
+    session.members.retain(|entry| entry.id != target);
+    session.admins.retain(|id| id != target);
+    save_room_state(session);
+    persist_session_store(session);
+    broadcast_room_state(session, None);
+    Ok(())
+}
+
+fn wipe_media_dir(room_id: &str) {
+    if !room_id.is_empty() {
+        let _ = std::fs::remove_dir_all(attachments::media_dir(room_id));
+    }
+}
+
+fn wipe_local_history(session: &mut ActiveSession) {
+    if let Some(store) = session.store.as_mut() {
+        store.data.history.clear();
+    }
+    wipe_media_dir(&session.room_link.room_id);
+}
+
+/// Send one sealed chat frame directly to every connected peer (mesh, no hub).
+fn broadcast_chat_frame(
+    session: &mut ActiveSession,
+    frame_b64: &str,
+    except: Option<&str>,
+) -> Result<(), String> {
+    let message = LinkMessage::Chat {
+        v: PROTOCOL_VERSION,
+        frame: frame_b64.to_owned(),
+    };
+    for (peer_id, state) in session.peer_links.iter() {
+        if except == Some(peer_id.as_str()) {
+            continue;
+        }
+        let _ = send_link_message(&state.link, &message);
+    }
+    Ok(())
+}
+
+fn start_mesh_joins(session: &mut ActiveSession, tx: &mpsc::UnboundedSender<Message>) {
+    let Some(turn) = session.turn.clone() else {
+        return;
+    };
+    let targets: Vec<String> = session
+        .members
+        .iter()
+        .filter(|entry| {
+            entry.id != session.member_id
+                && entry.id != session.approver_id
+                && !session.peer_links.contains_key(&entry.id)
+                && !session.peer_offers.contains_key(&entry.id)
+        })
+        .map(|entry| entry.id.clone())
+        .collect();
+    for target in targets {
+        session.peer_offers.insert(
+            target.clone(),
+            PeerOffer {
+                allocation: None,
+                relay_addr: None,
+                last_sent: None,
+                started_at: Instant::now(),
+            },
+        );
+        tokio::spawn(run_peer_allocate(
+            session.generation,
+            target,
+            turn.clone(),
+            tx.clone(),
+        ));
+    }
+}
+
+fn send_peer_join(session: &mut ActiveSession, target_id: &str) {
+    let signal = session.signal.clone();
+    let Some(signal) = signal else {
+        return;
+    };
+    let Some(offer) = session.peer_offers.get_mut(target_id) else {
+        return;
+    };
+    let Some(relay) = offer.relay_addr else {
+        return;
+    };
+    offer.last_sent = Some(Instant::now());
+    let payload = SignalPayload::PeerJoin {
+        v: PROTOCOL_VERSION,
+        from_id: session.member_id.clone(),
+        from_instance_id: session.instance_id.clone(),
+        nickname: session.nickname.clone(),
+        to_id: target_id.to_owned(),
+        relay_addr: relay.to_string(),
+    };
+    let _ = send_signal_payload(
+        &signal,
+        &session.password_key,
+        &session.room_link.room_id,
+        &payload,
+    );
+}
+
+fn resend_peer_offers(session: &mut ActiveSession) {
+    let signal = session.signal.clone();
+    let room_id = session.room_link.room_id.clone();
+    let password_key = session.password_key;
+    let from_id = session.member_id.clone();
+    let from_instance_id = session.instance_id.clone();
+    let nickname = session.nickname.clone();
+    let mut payloads: Vec<SignalPayload> = Vec::new();
+    let mut expired: Vec<String> = Vec::new();
+    for (target, offer) in session.peer_offers.iter_mut() {
+        if offer.started_at.elapsed() >= PEER_OFFER_TIMEOUT {
+            expired.push(target.clone());
+            continue;
+        }
+        let Some(relay) = offer.relay_addr else {
+            continue;
+        };
+        if offer
+            .last_sent
+            .is_none_or(|sent| sent.elapsed() >= PEER_RESEND_INTERVAL)
+        {
+            offer.last_sent = Some(Instant::now());
+            payloads.push(SignalPayload::PeerJoin {
+                v: PROTOCOL_VERSION,
+                from_id: from_id.clone(),
+                from_instance_id: from_instance_id.clone(),
+                nickname: nickname.clone(),
+                to_id: target.clone(),
+                relay_addr: relay.to_string(),
+            });
+        }
+    }
+    for target in expired {
+        session.peer_offers.remove(&target);
+    }
+    if let Some(signal) = signal {
+        for payload in payloads {
+            let _ = send_signal_payload(&signal, &password_key, &room_id, &payload);
+        }
     }
 }
 
@@ -2303,302 +3068,13 @@ fn message_sender(session: &ActiveSession, message_id: &str) -> Option<String> {
         .map(|message| message.sender_id.clone())
 }
 
-fn broadcast_roster(session: &ActiveSession) {
-    let roster = LinkMessage::Roster {
-        v: PROTOCOL_VERSION,
-        roster: session.members.clone(),
-        admins: session.admins.clone(),
-    };
-    for state in session.guest_links.values() {
-        let _ = send_link_message(&state.link, &roster);
-    }
-}
-
 fn normalized_nickname(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-fn wipe_media_dir(room_id: &str) {
-    if !room_id.is_empty() {
-        let _ = std::fs::remove_dir_all(attachments::media_dir(room_id));
-    }
-}
-
-fn wipe_local_history(session: &mut ActiveSession) {
-    if let Some(store) = session.store.as_mut() {
-        store.data.history.clear();
-    }
-    wipe_media_dir(&session.room_link.room_id);
-}
-
-/// Queue a Takeover message to the chosen successor over the owner's link.
-fn start_owner_transfer(session: &mut ActiveSession, successor_id: &str) -> Result<(), String> {
-    if session.role != Role::Owner || session.phase != Phase::Connected {
-        return Err("Передать комнату может только владелец подключённой комнаты".to_owned());
-    }
-    if successor_id == session.member_id {
-        return Err("Нельзя передать комнату самому себе".to_owned());
-    }
-    let Some(state) = session.guest_links.get(successor_id) else {
-        return Err("Участник уже не в комнате".to_owned());
-    };
-    let new_owner_nickname = session
-        .known_names
-        .get(successor_id)
-        .cloned()
-        .or_else(|| {
-            session
-                .members
-                .iter()
-                .find(|entry| entry.id == successor_id)
-                .map(|entry| entry.nickname.clone())
-        })
-        .unwrap_or_else(|| successor_id.to_owned());
-    let members: Vec<RosterEntry> = session
-        .members
-        .iter()
-        .filter(|entry| !entry.is_owner && entry.id != successor_id)
-        .cloned()
-        .collect();
-    let admins: Vec<String> = session
-        .admins
-        .iter()
-        .filter(|id| id.as_str() != successor_id)
-        .cloned()
-        .collect();
-    let takeover = LinkMessage::Takeover {
-        v: PROTOCOL_VERSION,
-        new_owner_nickname,
-        members,
-        admins,
-        banned: session.banned.clone(),
-        known_names: session.known_names.clone(),
-        nickname_owners: session.nickname_owners.clone(),
-    };
-    send_link_message(&state.link, &takeover).map_err(err_text)
-}
-
-/// Owner-side removal of an approved member (optionally banning the nickname).
-fn owner_remove_member(session: &mut ActiveSession, member_id: &str, ban: bool) -> Result<(), String> {
-    if session.role != Role::Owner || session.phase != Phase::Connected {
-        return Err("Управлять участниками может только владелец подключённой комнаты".to_owned());
-    }
-    if member_id == session.member_id {
-        return Err("Нельзя удалить самого владельца".to_owned());
-    }
-    let Some(state) = session.guest_links.remove(member_id) else {
-        return Err("Участник уже не в комнате".to_owned());
-    };
-    let nickname = session
-        .known_names
-        .get(member_id)
-        .cloned()
-        .or_else(|| {
-            session
-                .members
-                .iter()
-                .find(|entry| entry.id == member_id)
-                .map(|entry| entry.nickname.clone())
-        })
-        .unwrap_or_else(|| member_id.to_owned());
-    if ban {
-        let key = normalized_nickname(&nickname);
-        if !key.is_empty() && !session.banned.iter().any(|item| item == &key) {
-            session.banned.push(key);
-        }
-    }
-    let reason = if ban {
-        "Вы забанены в комнате"
-    } else {
-        "Вас удалили из комнаты"
-    };
-    state.link.send_then_close(bye_bytes(reason));
-    session.members.retain(|entry| entry.id != member_id);
-    session.admins.retain(|id| id != member_id);
-    broadcast_roster(session);
-    if let Some(store) = session.store.as_mut() {
-        store.data.admins = session.admins.clone();
-        store.data.banned = session.banned.clone();
-    }
-    persist_session_store(session);
-    Ok(())
-}
-
-/// Send one sealed chat frame over the session: guests send it to the owner,
-/// the owner relays it to every connected guest (optionally except one).
-fn broadcast_chat_frame(
-    session: &mut ActiveSession,
-    frame_b64: &str,
-    except: Option<&str>,
-) -> Result<(), String> {
-    match session.role {
-        Role::Owner => {
-            let message = LinkMessage::Chat {
-                v: PROTOCOL_VERSION,
-                frame: frame_b64.to_owned(),
-            };
-            for (guest_id, state) in session.guest_links.iter() {
-                if except == Some(guest_id.as_str()) {
-                    continue;
-                }
-                let _ = send_link_message(&state.link, &message);
-            }
-            Ok(())
-        }
-        Role::Guest => {
-            let bytes = serde_json::to_vec(&LinkMessage::Chat {
-                v: PROTOCOL_VERSION,
-                frame: frame_b64.to_owned(),
-            })
-            .map_err(|error| error.to_string())?;
-            let Some(link) = session.link_handle.as_ref() else {
-                return Err("Соединение с владельцем ещё не установлено".to_owned());
-            };
-            link.send(bytes).map_err(err_text)
-        }
-    }
-}
-
-fn owner_on_chat(session: &mut ActiveSession, link_id: &str, frame: String) {
-    let Ok(decoded) =
-        decode_chat_frame(&session.room_link.room_id, &session.room_key, &frame)
-    else {
-        return;
-    };
-    // The link authenticates the guest; the frame sender must match it and
-    // its sequence number must be strictly increasing.
-    if decoded.sender_id != link_id {
-        return;
-    }
-    let sequence = decoded.sequence;
-    let Some(state) = session.guest_links.get_mut(link_id) else {
-        return;
-    };
-    if sequence <= state.last_seq {
-        return;
-    }
-    state.last_seq = sequence;
-
-    if !decoded.deleted_ids.is_empty() {
-        let is_admin = session.admins.iter().any(|id| id == link_id);
-        let own_only = decoded
-            .deleted_ids
-            .iter()
-            .all(|id| message_sender(session, id).as_deref() == Some(link_id));
-        if !is_admin && !own_only {
-            return;
-        }
-    }
-    let outcome = ingest_decoded_frame(session, &frame, decoded, false);
-    if !outcome.accepted() {
-        return;
-    }
-    if outcome.should_persist() {
-        persist_session_store(session);
-    }
-
-    let message = LinkMessage::Chat {
-        v: PROTOCOL_VERSION,
-        frame,
-    };
-    for (guest_id, other) in session.guest_links.iter() {
-        if guest_id != link_id {
-            let _ = send_link_message(&other.link, &message);
-        }
-    }
-}
-
-fn owner_remove_guest(session: &mut ActiveSession, guest_id: &str) {
-    if let Some(state) = session.guest_links.remove(guest_id) {
-        state.link.shutdown();
-    } else {
-        return;
-    }
-    session.members.retain(|entry| entry.id != guest_id);
-    let roster = LinkMessage::Roster {
-        v: PROTOCOL_VERSION,
-        roster: session.members.clone(),
-        admins: session.admins.clone(),
-    };
-    for state in session.guest_links.values() {
-        let _ = send_link_message(&state.link, &roster);
-    }
-    persist_session_store(session);
-}
-
 // ---------------------------------------------------------------------------
-// Guest-side link message handling
+// Guest-side admission handshake
 // ---------------------------------------------------------------------------
-
-fn guest_on_link_message(session: &mut ActiveSession, bytes: &[u8]) -> GuestOutcome {
-    let Ok(message) = serde_json::from_slice::<LinkMessage>(bytes) else {
-        return GuestOutcome::Continue;
-    };
-    match message {
-        LinkMessage::Welcome {
-            v,
-            room_id,
-            you_id,
-            owner_id,
-            owner_nickname,
-            roster,
-            known_names,
-            admins,
-        } => {
-            guest_on_welcome(
-                session,
-                v,
-                room_id,
-                you_id,
-                owner_id,
-                owner_nickname,
-                roster,
-                known_names,
-                admins,
-            );
-            GuestOutcome::Continue
-        }
-        LinkMessage::History { v, frames, done } => {
-            guest_on_history(session, v, frames, done);
-            GuestOutcome::Continue
-        }
-        LinkMessage::Roster { v, roster, admins } => {
-            let outcome = guest_on_roster(session, v, roster, admins);
-            if matches!(outcome, GuestOutcome::Continue) {
-                persist_session_store(session);
-            }
-            outcome
-        }
-        LinkMessage::Chat { v, frame } => guest_on_chat(session, v, frame),
-        LinkMessage::AdminAction { .. } => GuestOutcome::Continue,
-        LinkMessage::Takeover {
-            v,
-            new_owner_nickname,
-            members,
-            admins,
-            banned,
-            known_names,
-            nickname_owners,
-        } => {
-            guest_takeover(
-                session,
-                v,
-                new_owner_nickname,
-                members,
-                admins,
-                banned,
-                known_names,
-                nickname_owners,
-            );
-            GuestOutcome::Continue
-        }
-        LinkMessage::Bye { reason, .. } => GuestOutcome::End(if reason.trim().is_empty() {
-            "Владелец закрыл комнату".to_owned()
-        } else {
-            reason
-        }),
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn guest_on_welcome(
@@ -2611,47 +3087,57 @@ fn guest_on_welcome(
     roster: Vec<RosterEntry>,
     known_names: BTreeMap<String, String>,
     admins: Vec<String>,
-) {
-    if v != PROTOCOL_VERSION {
-        return;
+    banned: Vec<String>,
+    banned_keys: Vec<String>,
+    nickname_owners: BTreeMap<String, String>,
+) -> bool {
+    if v != PROTOCOL_VERSION || session.role != Role::Guest {
+        return false;
     }
     if session.phase != Phase::Connecting && session.phase != Phase::Connected {
-        return;
+        return false;
     }
-    if room_id != session.room_link.room_id
-        || you_id != session.member_id
-        || owner_id != session.owner_id
-    {
-        return;
+    if room_id != session.room_link.room_id || you_id != session.member_id {
+        return false;
     }
     let first = session.phase == Phase::Connecting;
-    session.owner_nickname = owner_nickname;
-    session.members = roster;
-    if !session.owner_id.is_empty()
-        && !session.members.iter().any(|entry| entry.id == session.owner_id)
-    {
-        session.members.insert(
-            0,
-            RosterEntry {
-                id: session.owner_id.clone(),
-                nickname: session.owner_nickname.clone(),
-                is_owner: true,
-            },
-        );
-    }
-    if !session.members.iter().any(|entry| entry.id == session.member_id) {
-        session.members.push(RosterEntry {
+    let mut members = roster;
+    if !members.iter().any(|entry| entry.id == session.member_id) {
+        members.push(RosterEntry {
             id: session.member_id.clone(),
             nickname: session.nickname.clone(),
             is_owner: false,
         });
     }
-    // Keep names remembered from earlier visits (for old messages), then let
-    // the fresh roster from the owner override them.
-    let mut merged_names = session.known_names.clone();
-    merged_names.extend(known_names);
-    session.known_names = merged_names;
-    session.admins = admins;
+    let has_owner = !owner_id.is_empty()
+        && members.iter().any(|entry| entry.id == owner_id);
+    for entry in members.iter_mut() {
+        entry.is_owner = has_owner && entry.id == owner_id;
+    }
+    session.members = members;
+    if has_owner {
+        let nickname = if owner_nickname.trim().is_empty() {
+            session
+                .members
+                .iter()
+                .find(|entry| entry.id == owner_id)
+                .map(|entry| entry.nickname.clone())
+                .unwrap_or_default()
+        } else {
+            owner_nickname
+        };
+        set_room_owner(session, Some((owner_id, nickname)));
+    } else {
+        set_room_owner(session, None);
+    }
+    session.admins = admins
+        .into_iter()
+        .filter(|id| session.members.iter().any(|entry| &entry.id == id))
+        .collect();
+    session.admins.dedup();
+    for (id, name) in known_names {
+        session.known_names.entry(id).or_insert(name);
+    }
     for entry in &session.members {
         session
             .known_names
@@ -2659,20 +3145,43 @@ fn guest_on_welcome(
     }
     session
         .known_names
-        .insert(session.owner_id.clone(), session.owner_nickname.clone());
-    session
-        .known_names
         .insert(session.member_id.clone(), session.nickname.clone());
-
+    for ban in banned {
+        if !session.banned.iter().any(|item| item == &ban) {
+            session.banned.push(ban);
+        }
+    }
+    for key in banned_keys {
+        if !session.banned_keys.iter().any(|item| item == &key) {
+            session.banned_keys.push(key);
+        }
+    }
+    for (nick, key) in nickname_owners {
+        session.nickname_owners.entry(nick).or_insert(key);
+    }
+    let member_key = session
+        .store
+        .as_ref()
+        .map(|store| store.data.member_key.clone())
+        .unwrap_or_default();
+    session
+        .nickname_owners
+        .entry(normalized_nickname(&session.nickname))
+        .or_insert(member_key);
     if let Some(store) = session.store.as_mut() {
+        store.data.role = Role::Guest;
         store.data.member_id = session.member_id.clone();
         store.data.owner_id = session.owner_id.clone();
         store.data.nickname = session.nickname.clone();
         store.data.room_key = hex::encode(session.room_key);
         store.data.known_names = session.known_names.clone();
         store.data.admins = session.admins.clone();
-        store.data.mark_own(&session.member_id);
+        store.data.banned = session.banned.clone();
+        store.data.banned_keys = session.banned_keys.clone();
+        store.data.nickname_owners = session.nickname_owners.clone();
+        store.data.mark_own(&session.member_id.clone());
     }
+    session.refresh_peer_keys();
     if first {
         let rebuilt = session.store.as_ref().map(|store| {
             rebuild_messages_from_history(&store.data, &store.data.room_id, &session.room_key)
@@ -2685,12 +3194,14 @@ fn guest_on_welcome(
             session.attachments = attachments;
             session.deleted_ids = deleted;
         }
+        session.phase = Phase::Connected;
+        session.status = None;
+        session.error = None;
         persist_session_store(session);
+        true
+    } else {
+        false
     }
-    session.phase = Phase::Connected;
-    session.migrating = false;
-    session.status = None;
-    session.error = None;
 }
 
 fn guest_on_history(session: &mut ActiveSession, v: u8, frames: Vec<String>, _done: bool) {
@@ -2701,9 +3212,6 @@ fn guest_on_history(session: &mut ActiveSession, v: u8, frames: Vec<String>, _do
     let room_id = session.room_link.room_id.clone();
     let mut changed = false;
     for frame in frames {
-        // On re-entry the local history from the previous visit is already
-        // in the store; the owner sends the full history again, so skip frames
-        // that we already have instead of duplicating messages.
         let already_have = session
             .store
             .as_ref()
@@ -2726,169 +3234,6 @@ fn guest_on_history(session: &mut ActiveSession, v: u8, frames: Vec<String>, _do
     if changed {
         persist_session_store(session);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn guest_takeover(
-    session: &mut ActiveSession,
-    v: u8,
-    new_owner_nickname: String,
-    members: Vec<RosterEntry>,
-    admins: Vec<String>,
-    banned: Vec<String>,
-    known_names: BTreeMap<String, String>,
-    nickname_owners: BTreeMap<String, String>,
-) {
-    if v != PROTOCOL_VERSION || session.role != Role::Guest {
-        return;
-    }
-    let new_owner_id = session.member_id.clone();
-    let new_owner_nickname = if new_owner_nickname.trim().is_empty() {
-        session.nickname.clone()
-    } else {
-        new_owner_nickname
-    };
-    session.role = Role::Owner;
-    session.owner_id = new_owner_id.clone();
-    session.owner_nickname = new_owner_nickname.clone();
-    session.owner_instance_id = session.instance_id.clone();
-    session.owner_signal_id = None;
-    session.claim_started_at_ms = unix_ms();
-    session.migrating = false;
-    session.hub_allocation = None;
-    if let Some(link) = session.link_handle.take() {
-        link.shutdown();
-    }
-    session.guest_net = None;
-    session.guest_links.clear();
-    session.pending.clear();
-    session.admins = admins;
-    session.admins.retain(|id| id != &new_owner_id);
-    session.banned = banned;
-    session.nickname_owners = nickname_owners;
-    for (id, name) in known_names {
-        session.known_names.entry(id).or_insert(name);
-    }
-    session
-        .known_names
-        .insert(new_owner_id.clone(), new_owner_nickname.clone());
-    let member_key = session
-        .store
-        .as_ref()
-        .map(|store| store.data.member_key.clone())
-        .unwrap_or_default();
-    session
-        .nickname_owners
-        .entry(new_owner_nickname.trim().to_lowercase())
-        .or_insert(member_key);
-    let mut roster = vec![RosterEntry {
-        id: new_owner_id.clone(),
-        nickname: new_owner_nickname.clone(),
-        is_owner: true,
-    }];
-    for entry in members {
-        if entry.id != new_owner_id && !roster.iter().any(|known| known.id == entry.id) {
-            roster.push(RosterEntry {
-                id: entry.id,
-                nickname: entry.nickname,
-                is_owner: false,
-            });
-        }
-    }
-    session.members = roster;
-    if let Some(store) = session.store.as_mut() {
-        store.data.role = Role::Owner;
-        store.data.owner_id = new_owner_id.clone();
-        store.data.member_id = new_owner_id.clone();
-        store.data.nickname = new_owner_nickname.clone();
-        store.data.admins = session.admins.clone();
-        store.data.banned = session.banned.clone();
-        store.data.nickname_owners = session.nickname_owners.clone();
-        store.data.known_names = session.known_names.clone();
-        store.data.mark_own(&new_owner_id);
-    }
-    session.phase = Phase::Connected;
-    session.status = None;
-    session.error = None;
-    persist_session_store(session);
-    send_owner_claim(session, true);
-    let offer = SignalPayload::HubOffer {
-        v: PROTOCOL_VERSION,
-        owner_id: new_owner_id,
-        owner_nickname: new_owner_nickname,
-        owner_instance_id: session.instance_id.clone(),
-    };
-    if let Some(signal) = session.signal.as_ref() {
-        let _ = send_signal_payload(
-            signal,
-            &session.password_key,
-            &session.room_link.room_id,
-            &offer,
-        );
-    }
-}
-
-fn guest_on_roster(
-    session: &mut ActiveSession,
-    v: u8,
-    roster: Vec<RosterEntry>,
-    admins: Vec<String>,
-) -> GuestOutcome {
-    if v != PROTOCOL_VERSION || session.phase != Phase::Connected {
-        return GuestOutcome::Continue;
-    }
-    if !roster.is_empty() && !roster.iter().any(|entry| entry.id == session.member_id) {
-        return GuestOutcome::End("Владелец удалил вас из комнаты".to_owned());
-    }
-    session.members = roster;
-    session.admins = admins;
-    for entry in &session.members {
-        session
-            .known_names
-            .insert(entry.id.clone(), entry.nickname.clone());
-    }
-    if let Some(store) = session.store.as_mut() {
-        store.data.known_names = session.known_names.clone();
-        store.data.admins = session.admins.clone();
-    }
-    GuestOutcome::Continue
-}
-
-fn guest_on_chat(session: &mut ActiveSession, v: u8, frame: String) -> GuestOutcome {
-    if v != PROTOCOL_VERSION || session.phase != Phase::Connected {
-        return GuestOutcome::Continue;
-    }
-    let Ok(decoded) =
-        decode_chat_frame(&session.room_link.room_id, &session.room_key, &frame)
-    else {
-        return GuestOutcome::Continue;
-    };
-    // The owner never echoes our own frames back; ignore replays.
-    if decoded.sender_id == session.member_id
-        || session
-            .store
-            .as_ref()
-            .is_some_and(|store| store.data.is_own(&decoded.sender_id))
-    {
-        return GuestOutcome::Continue;
-    }
-    if !decoded.deleted_ids.is_empty() {
-        let sender = decoded.sender_id.as_str();
-        let privileged = sender == session.owner_id
-            || session.admins.iter().any(|id| id == sender);
-        let own_only = decoded
-            .deleted_ids
-            .iter()
-            .all(|id| message_sender(session, id).as_deref() == Some(sender));
-        if !privileged && !own_only {
-            return GuestOutcome::Continue;
-        }
-    }
-    let outcome = ingest_decoded_frame(session, &frame, decoded, false);
-    if outcome.should_persist() {
-        persist_session_store(session);
-    }
-    GuestOutcome::Continue
 }
 
 #[cfg(test)]
@@ -2923,6 +3268,7 @@ mod tests {
         );
         session.password_key = PASSWORD_KEY;
         session.phase = Phase::Connected;
+        session.owner_nickname = "Владелец".to_owned();
         session.known_names = BTreeMap::from([(OWNER_ID.to_owned(), "Владелец".to_owned())]);
         session.members = vec![RosterEntry {
             id: OWNER_ID.to_owned(),
@@ -2954,20 +3300,19 @@ mod tests {
             pubkey: "11".repeat(32),
             relay_addr: "203.0.113.5:50000".to_owned(),
             sent_at_ms: 1_700_000_000_000,
-            member_key: "key-1".to_owned(),
+            member_key: format!("key-{nickname}"),
         }
     }
 
-    fn fake_guest(
-        _guest_id: &str,
+    fn fake_peer(
         instance_id: &str,
         approval_blob: &str,
-    ) -> (GuestLinkState, mpsc::UnboundedReceiver<LinkCommand>) {
+    ) -> (PeerLinkState, mpsc::UnboundedReceiver<LinkCommand>) {
         let (link, rx) = LinkHandle::test_pair();
         (
-            GuestLinkState {
+            PeerLinkState {
                 instance_id: instance_id.to_owned(),
-                relay_addr: "203.0.113.5:50000".parse().unwrap(),
+                member_key: String::new(),
                 link,
                 last_seq: 0,
                 approval_blob: approval_blob.to_owned(),
@@ -2976,8 +3321,28 @@ mod tests {
         )
     }
 
+    fn add_connected_peer(
+        session: &mut ActiveSession,
+        id: &str,
+        instance_id: &str,
+        nickname: &str,
+        approval_blob: &str,
+    ) -> mpsc::UnboundedReceiver<LinkCommand> {
+        let (state, rx) = fake_peer(instance_id, approval_blob);
+        session.peer_links.insert(id.to_owned(), state);
+        session.known_names.insert(id.to_owned(), nickname.to_owned());
+        if !session.members.iter().any(|entry| entry.id == id) {
+            session.members.push(RosterEntry {
+                id: id.to_owned(),
+                nickname: nickname.to_owned(),
+                is_owner: false,
+            });
+        }
+        rx
+    }
+
     #[test]
-    fn owner_pending_requests_dedupe_capacity_duplicate_approval_and_leave() {
+    fn host_pending_requests_dedupe_capacity_duplicate_approval_and_leave() {
         let (mut director, _messages) = owner_director();
         let room_id = director
             .session
@@ -2991,19 +3356,22 @@ mod tests {
         {
             let session = director.session.as_mut().unwrap();
             session.signal = Some(signal);
-            // 17 connected guests are enough to fill the room together with
-            // the owner and a few pending requests.
             for index in 0..17 {
-                let (state, _rx) = fake_guest(
+                add_connected_peer(
+                    session,
                     &format!("guest-{index}"),
                     &format!("inst-connected-{index}"),
+                    &format!("Участник {index}"),
                     "stored-approval",
                 );
-                session.guest_links.insert(format!("guest-{index}"), state);
             }
-            let (state, rx) = fake_guest("guest-approved", "inst-approved", "APPROVAL-BLOB");
-            session.guest_links.insert("guest-approved".to_owned(), state);
-            approved_rx = rx;
+            approved_rx = add_connected_peer(
+                session,
+                "guest-approved",
+                "inst-approved",
+                "Одобренный",
+                "APPROVAL-BLOB",
+            );
         }
         let generation = director.session.as_ref().unwrap().generation;
 
@@ -3019,7 +3387,10 @@ mod tests {
 
         // Random garbage and stale generations are ignored.
         director.on_signaling_custom_data(generation, "AAAA".to_owned());
-        director.on_signaling_custom_data(generation + 1, sealed(&join_request("inst-x", "X"), &room_id));
+        director.on_signaling_custom_data(
+            generation + 1,
+            sealed(&join_request("inst-x", "X"), &room_id),
+        );
         assert_eq!(director.session.as_ref().unwrap().pending.len(), 1);
 
         // Already approved member: the stored approval blob is re-sent and no
@@ -3076,8 +3447,8 @@ mod tests {
         );
         let session = director.session.as_ref().unwrap();
         assert!(session.pending.is_empty());
-        assert!(!session.guest_links.contains_key("guest-approved"));
-        assert_eq!(session.guest_links.len(), 17);
+        assert!(!session.peer_links.contains_key("guest-approved"));
+        assert_eq!(session.peer_links.len(), 17);
         let mut rx = approved_rx;
         assert!(matches!(rx.try_recv(), Ok(LinkCommand::Shutdown)));
     }
@@ -3091,88 +3462,80 @@ mod tests {
     }
 
     #[test]
-    fn owner_relays_frames_with_sender_and_sequence_checks() {
+    fn mesh_delivers_frames_directly_with_sender_and_sequence_checks() {
         let (mut director, _messages) = owner_director();
-        let (rx_a_holder, rx_b_holder);
+        let (mut rx_a, mut rx_b);
         let room_id;
         {
             let session = director.session.as_mut().unwrap();
             room_id = session.room_link.room_id.clone();
-            session.known_names.insert("guest-a".to_owned(), "Аня".to_owned());
-            session.known_names.insert("guest-b".to_owned(), "Боря".to_owned());
-            let (state_a, rx_a) = fake_guest("guest-a", "inst-a", "approval-a");
-            let (state_b, rx_b) = fake_guest("guest-b", "inst-b", "approval-b");
-            session.guest_links.insert("guest-a".to_owned(), state_a);
-            session.guest_links.insert("guest-b".to_owned(), state_b);
-            rx_a_holder = rx_a;
-            rx_b_holder = rx_b;
+            rx_a = add_connected_peer(session, "guest-a", "inst-a", "Аня", "");
+            rx_b = add_connected_peer(session, "guest-b", "inst-b", "Боря", "");
         }
-        let mut rx_a = rx_a_holder;
-        let mut rx_b = rx_b_holder;
 
         let (frame1, _) = seal_chat_frame(&room_id, "guest-a", 1, "привет", &ROOM_KEY).unwrap();
-        owner_on_link_message(
-            director.session.as_mut().unwrap(),
-            "guest-a",
-            &link_chat_bytes(&frame1),
-        );
         {
-            let session = director.session.as_ref().unwrap();
+            let session = director.session.as_mut().unwrap();
+            assert!(matches!(
+                session_on_link_message(session, "guest-a", &link_chat_bytes(&frame1)),
+                LinkOutcome::Continue
+            ));
             assert_eq!(session.messages.len(), 1);
             assert_eq!(session.messages[0].text, "привет");
             assert_eq!(session.messages[0].nickname, "Аня");
             assert!(!session.messages[0].mine);
         }
-        match rx_b.try_recv() {
-            Ok(LinkCommand::Send(bytes)) => {
-                let message: LinkMessage = serde_json::from_slice(&bytes).unwrap();
-                match message {
-                    LinkMessage::Chat { frame, .. } => assert_eq!(frame, frame1),
-                    _ => panic!("expected chat relay"),
-                }
-            }
-            _ => panic!("other guest must receive the frame"),
-        }
-        // The sender does not get its own message echoed back.
+        // Direct mesh delivery: the sender sends to every peer itself, nothing
+        // is relayed through the owner.
+        assert!(rx_b.try_recv().is_err());
         assert!(rx_a.try_recv().is_err());
 
         // Replaying the same frame is ignored (sequence is not increasing).
-        owner_on_link_message(
-            director.session.as_mut().unwrap(),
-            "guest-a",
-            &link_chat_bytes(&frame1),
-        );
-        assert_eq!(director.session.as_ref().unwrap().messages.len(), 1);
-        assert!(rx_b.try_recv().is_err());
+        {
+            let session = director.session.as_mut().unwrap();
+            assert!(matches!(
+                session_on_link_message(session, "guest-a", &link_chat_bytes(&frame1)),
+                LinkOutcome::Continue
+            ));
+            assert_eq!(session.messages.len(), 1);
+        }
 
         // A frame claiming another sender on this link is ignored.
         let (spoofed, _) = seal_chat_frame(&room_id, "guest-b", 2, "spoof", &ROOM_KEY).unwrap();
-        owner_on_link_message(
-            director.session.as_mut().unwrap(),
-            "guest-a",
-            &link_chat_bytes(&spoofed),
-        );
-        assert_eq!(director.session.as_ref().unwrap().messages.len(), 1);
-        assert!(rx_b.try_recv().is_err());
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, "guest-a", &link_chat_bytes(&spoofed));
+            assert_eq!(session.messages.len(), 1);
+        }
 
         // A fresh sequence number from the right sender is accepted.
         let (frame3, _) = seal_chat_frame(&room_id, "guest-a", 3, "ещё", &ROOM_KEY).unwrap();
-        owner_on_link_message(
-            director.session.as_mut().unwrap(),
-            "guest-a",
-            &link_chat_bytes(&frame3),
-        );
         {
-            let session = director.session.as_ref().unwrap();
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, "guest-a", &link_chat_bytes(&frame3));
             assert_eq!(session.messages.len(), 2);
             assert_eq!(session.messages[1].text, "ещё");
         }
-        assert!(matches!(rx_b.try_recv(), Ok(LinkCommand::Send(_))));
-        assert!(rx_a.try_recv().is_err());
+
+        // Sending broadcasts the sealed frame to every connected peer directly.
+        director.send_text("всем").unwrap();
+        for rx in [&mut rx_a, &mut rx_b] {
+            match rx.try_recv() {
+                Ok(LinkCommand::Send(bytes)) => match serde_json::from_slice::<LinkMessage>(&bytes)
+                    .unwrap()
+                {
+                    LinkMessage::Chat { frame, .. } => {
+                        assert!(!frame.is_empty());
+                    }
+                    _ => panic!("expected chat broadcast"),
+                },
+                _ => panic!("every peer must receive the frame directly"),
+            }
+        }
     }
 
     #[test]
-    fn guest_accepts_foreign_frames_only_and_rejection_fails_session() {
+    fn guest_link_messages_owner_exit_and_removal() {
         let (mut director, _messages) = owner_director();
         let room_id = director
             .session
@@ -3182,7 +3545,6 @@ mod tests {
             .room_id
             .clone();
         let (signal, _signal_rx) = SignalHandle::test_pair();
-        // Replace the owner session with a connected guest session.
         let mut guest = ActiveSession::new_guest(
             1,
             room_link(),
@@ -3192,22 +3554,35 @@ mod tests {
         guest.password_key = PASSWORD_KEY;
         guest.room_key = ROOM_KEY;
         guest.member_id = "guest-1".to_owned();
+        guest.approver_id = OWNER_ID.to_owned();
         guest.owner_id = OWNER_ID.to_owned();
+        guest.owner_nickname = "Владелец".to_owned();
         guest.phase = Phase::Connected;
         guest.signal = Some(signal);
-        guest
-            .known_names
-            .insert(OWNER_ID.to_owned(), "Владелец".to_owned());
+        guest.known_names = BTreeMap::from([(OWNER_ID.to_owned(), "Владелец".to_owned())]);
+        guest.members = vec![
+            RosterEntry {
+                id: OWNER_ID.to_owned(),
+                nickname: "Владелец".to_owned(),
+                is_owner: true,
+            },
+            RosterEntry {
+                id: "guest-1".to_owned(),
+                nickname: "Гость".to_owned(),
+                is_owner: false,
+            },
+        ];
+        let rx_owner = add_connected_peer(&mut guest, OWNER_ID, "inst-owner", "Владелец", "");
         director.session = Some(guest);
 
-        let (owner_frame, _) = seal_chat_frame(&room_id, OWNER_ID, 1, "здравствуйте", &ROOM_KEY).unwrap();
-        let bytes = link_chat_bytes(&owner_frame);
-        assert!(matches!(
-            guest_on_link_message(director.session.as_mut().unwrap(), &bytes),
-            GuestOutcome::Continue
-        ));
+        let (owner_frame, _) =
+            seal_chat_frame(&room_id, OWNER_ID, 1, "здравствуйте", &ROOM_KEY).unwrap();
         {
-            let session = director.session.as_ref().unwrap();
+            let session = director.session.as_mut().unwrap();
+            assert!(matches!(
+                session_on_link_message(session, OWNER_ID, &link_chat_bytes(&owner_frame)),
+                LinkOutcome::Continue
+            ));
             assert_eq!(session.messages.len(), 1);
             assert_eq!(session.messages[0].text, "здравствуйте");
             assert_eq!(session.messages[0].nickname, "Владелец");
@@ -3215,35 +3590,61 @@ mod tests {
         }
 
         // Frames claiming our own sender id are ignored.
-        let (own_frame, _) = seal_chat_frame(&room_id, "guest-1", 2, "своё", &ROOM_KEY).unwrap();
-        guest_on_link_message(
-            director.session.as_mut().unwrap(),
-            &link_chat_bytes(&own_frame),
-        );
-        assert_eq!(director.session.as_ref().unwrap().messages.len(), 1);
+        let (own_frame, _) =
+            seal_chat_frame(&room_id, "guest-1", 2, "своё", &ROOM_KEY).unwrap();
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, OWNER_ID, &link_chat_bytes(&own_frame));
+            assert_eq!(session.messages.len(), 1);
+        }
 
         // Frames from another room cannot be decrypted.
         let (foreign_frame, _) =
             seal_chat_frame(&"f".repeat(32), OWNER_ID, 3, "чужое", &ROOM_KEY).unwrap();
-        guest_on_link_message(
-            director.session.as_mut().unwrap(),
-            &link_chat_bytes(&foreign_frame),
-        );
-        assert_eq!(director.session.as_ref().unwrap().messages.len(), 1);
+        {
+            let session = director.session.as_mut().unwrap();
+            let _ = session_on_link_message(session, OWNER_ID, &link_chat_bytes(&foreign_frame));
+            assert_eq!(session.messages.len(), 1);
+        }
 
-        // Bye ends the session with a failure the UI can show.
+        // The owner leaving is just a peer leaving: the room stays connected
+        // and ownerless, no ownership is transferred.
         let bye = serde_json::to_vec(&LinkMessage::Bye {
             v: PROTOCOL_VERSION,
-            reason: "Владелец закрыл комнату".to_owned(),
+            reason: "Владелец вышел из комнаты — она продолжает работать".to_owned(),
         })
         .unwrap();
-        match guest_on_link_message(director.session.as_mut().unwrap(), &bye) {
-            GuestOutcome::End(reason) => assert_eq!(reason, "Владелец закрыл комнату"),
-            GuestOutcome::Continue => panic!("Bye must end the guest session"),
+        {
+            let session = director.session.as_mut().unwrap();
+            assert!(matches!(
+                session_on_link_message(session, OWNER_ID, &bye),
+                LinkOutcome::Continue
+            ));
+            assert_eq!(session.phase, Phase::Connected);
+            assert!(!session.has_owner());
+            assert!(session.owner_id.is_empty());
+            assert!(!session.members.iter().any(|entry| entry.is_owner));
+            assert!(!session.peer_links.contains_key(OWNER_ID));
+        }
+        let mut rx_owner = rx_owner;
+        assert!(matches!(rx_owner.try_recv(), Ok(LinkCommand::Shutdown)));
+
+        // An explicit removal by the owner/admin ends the session.
+        let removed = serde_json::to_vec(&LinkMessage::Removed {
+            v: PROTOCOL_VERSION,
+            reason: "Владелец удалил комнату".to_owned(),
+        })
+        .unwrap();
+        {
+            let session = director.session.as_mut().unwrap();
+            match session_on_link_message(session, "some-peer", &removed) {
+                LinkOutcome::End(reason) => assert_eq!(reason, "Владелец удалил комнату"),
+                _ => panic!("Removed must end the session"),
+            }
         }
 
         // A sealed JoinRejected received while waiting for approval fails the
-        // session with the owner's reason.
+        // session with the host's reason.
         let mut waiting = ActiveSession::new_guest(
             2,
             room_link(),
@@ -3257,28 +3658,209 @@ mod tests {
             &SignalPayload::JoinRejected {
                 v: PROTOCOL_VERSION,
                 instance_id: "inst-waiting".to_owned(),
-                reason: "Владелец отклонил заявку".to_owned(),
+                reason: "Заявка отклонена".to_owned(),
             },
             &room_id,
         );
         director.on_signaling_custom_data(2, blob);
         let session = director.session.as_ref().unwrap();
         assert_eq!(session.phase, Phase::Failed);
-        assert_eq!(session.error.as_deref(), Some("Владелец отклонил заявку"));
+        assert_eq!(session.error.as_deref(), Some("Заявка отклонена"));
+    }
+
+    #[test]
+    fn ownerless_room_keeps_working_and_elects_a_host() {
+        let mut guest_b = ActiveSession::new_guest(
+            9,
+            room_link(),
+            "Боря".to_owned(),
+            "inst-b".to_owned(),
+        );
+        guest_b.phase = Phase::Connected;
+        guest_b.member_id = "guest-b".to_owned();
+        guest_b.owner_id = OWNER_ID.to_owned();
+        guest_b.owner_nickname = "Владелец".to_owned();
+        guest_b.members = vec![
+            RosterEntry {
+                id: OWNER_ID.to_owned(),
+                nickname: "Владелец".to_owned(),
+                is_owner: true,
+            },
+            RosterEntry {
+                id: "guest-a".to_owned(),
+                nickname: "Аня".to_owned(),
+                is_owner: false,
+            },
+            RosterEntry {
+                id: "guest-b".to_owned(),
+                nickname: "Боря".to_owned(),
+                is_owner: false,
+            },
+        ];
+        let (mut rx_owner, mut rx_a);
+        {
+            let (state, rx) = fake_peer("inst-owner", "");
+            guest_b.peer_links.insert(OWNER_ID.to_owned(), state);
+            rx_owner = rx;
+            let (state, rx) = fake_peer("inst-a", "");
+            guest_b.peer_links.insert("guest-a".to_owned(), state);
+            rx_a = rx;
+        }
+        // The owner leaves: the remaining peers exchange a roster without an
+        // owner. Nobody is promoted to owner, and the room keeps working.
+        apply_room_state(
+            &mut guest_b,
+            vec![
+                RosterEntry {
+                    id: "guest-a".to_owned(),
+                    nickname: "Аня".to_owned(),
+                    is_owner: false,
+                },
+                RosterEntry {
+                    id: "guest-b".to_owned(),
+                    nickname: "Боря".to_owned(),
+                    is_owner: false,
+                },
+            ],
+            vec!["guest-b".to_owned()],
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        assert_eq!(guest_b.phase, Phase::Connected);
+        assert!(!guest_b.has_owner());
+        assert!(!guest_b.members.iter().any(|entry| entry.is_owner));
+        assert!(!guest_b.peer_links.contains_key(OWNER_ID));
+        assert!(matches!(
+            rx_owner.try_recv(),
+            Ok(LinkCommand::Shutdown)
+        ));
+        assert!(guest_b.peer_links.contains_key("guest-a"));
+        assert!(rx_a.try_recv().is_err());
+        // Admin guest-b is elected host even though guest-a has a smaller
+        // member id.
+        assert!(guest_b.is_approver());
+
+        let mut guest_a = ActiveSession::new_guest(
+            10,
+            room_link(),
+            "Аня".to_owned(),
+            "inst-a".to_owned(),
+        );
+        guest_a.phase = Phase::Connected;
+        guest_a.member_id = "guest-a".to_owned();
+        guest_a.members = guest_b.members.clone();
+        guest_a.admins = vec!["guest-b".to_owned()];
+        {
+            let (state, _) = fake_peer("inst-b", "");
+            guest_a.peer_links.insert("guest-b".to_owned(), state);
+        }
+        assert!(!guest_a.is_approver());
+        // Without admins the smallest member id handles requests, so exactly
+        // one member stays the admission host.
+        guest_a.admins.clear();
+        guest_b.admins.clear();
+        assert!(guest_a.is_approver());
+        assert!(!guest_b.is_approver());
+    }
+
+    #[test]
+    fn manual_transfer_owner_switches_roles_without_new_hub() {
+        let (mut director, _messages) = owner_director();
+        let mut rx_guest;
+        {
+            let session = director.session.as_mut().unwrap();
+            rx_guest = add_connected_peer(session, "guest-a", "inst-a", "Аня", "");
+        }
+        director
+            .handle_room_action("transfer_owner", "guest-a", false)
+            .unwrap();
+        {
+            let session = director.session.as_ref().unwrap();
+            assert_eq!(session.role, Role::Guest);
+            assert_eq!(session.owner_id, "guest-a");
+            assert_eq!(session.owner_nickname, "Аня");
+            assert!(
+                session
+                    .members
+                    .iter()
+                    .find(|entry| entry.id == "guest-a")
+                    .unwrap()
+                    .is_owner
+            );
+            assert!(
+                !session
+                    .members
+                    .iter()
+                    .find(|entry| entry.id == OWNER_ID)
+                    .unwrap()
+                    .is_owner
+            );
+        }
+        let msg = match rx_guest.try_recv() {
+            Ok(LinkCommand::Send(bytes)) => serde_json::from_slice::<LinkMessage>(&bytes).unwrap(),
+            _ => panic!("new owner must receive OwnerChanged"),
+        };
+        match msg {
+            LinkMessage::OwnerChanged {
+                owner_id,
+                owner_nickname,
+                ..
+            } => {
+                assert_eq!(owner_id, "guest-a");
+                assert_eq!(owner_nickname, "Аня");
+            }
+            _ => panic!("expected OwnerChanged"),
+        }
+
+        // The chosen participant becomes the new owner upon receiving it.
+        let mut guest = ActiveSession::new_guest(
+            5,
+            room_link(),
+            "Аня".to_owned(),
+            "inst-a".to_owned(),
+        );
+        guest.password_key = PASSWORD_KEY;
+        guest.room_key = ROOM_KEY;
+        guest.member_id = "guest-a".to_owned();
+        guest.owner_id = OWNER_ID.to_owned();
+        guest.phase = Phase::Connected;
+        guest.members = vec![
+            RosterEntry {
+                id: OWNER_ID.to_owned(),
+                nickname: "Владелец".to_owned(),
+                is_owner: true,
+            },
+            RosterEntry {
+                id: "guest-a".to_owned(),
+                nickname: "Аня".to_owned(),
+                is_owner: false,
+            },
+        ];
+        let bytes = serde_json::to_vec(&LinkMessage::OwnerChanged {
+            v: PROTOCOL_VERSION,
+            owner_id: "guest-a".to_owned(),
+            owner_nickname: "Аня".to_owned(),
+        })
+        .unwrap();
+        assert!(matches!(
+            session_on_link_message(&mut guest, OWNER_ID, &bytes),
+            LinkOutcome::Continue
+        ));
+        assert_eq!(guest.role, Role::Owner);
+        assert_eq!(guest.owner_id, "guest-a");
+        assert!(guest.is_approver());
     }
 
     #[test]
     fn poll_initializes_service_outside_tokio_runtime() {
-        // Regression: `chat_poll` is a synchronous FRB call executed on the
-        // bridge thread pool without a Tokio runtime context. The first call
-        // must not panic and must return a valid idle snapshot.
         let raw = ChatService::global().poll(0);
         let value: serde_json::Value =
             serde_json::from_str(&raw).expect("initial poll returns snapshot JSON");
         assert_eq!(value["phase"], "idle");
         assert!(value["revision"].as_u64().unwrap() >= 1);
 
-        // Commands issued from another runtime still reach the director.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
