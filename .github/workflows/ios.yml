@@ -1,18 +1,13 @@
 name: Build & Release (Windows + iOS + Android)
 
-# Запуск вручную: Actions → Build & Release (Windows + iOS + Android) → Run workflow.
-# Собирается на push в main/master (если менялись app, core или
-# workflow) и на push тега v* — тогда создаётся/обновляется GitHub Release
-# с volna-windows-x64.zip, volna-ios-unsigned.ipa и volna-android.apk.
+# Одна сборка на релиз: workflow запускается только при push тега v*
+# (собирает Windows/iOS/Android и создаёт/обновляет GitHub Release) или
+# вручную через Actions → Run workflow (только артефакты, без релиза).
+# Push в main/master сборку не запускает.
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
     tags: ['v*']
-    paths:
-      - 'app/**'
-      - 'core/**'
-      - '.github/workflows/ios.yml'
 
 permissions:
   contents: write
