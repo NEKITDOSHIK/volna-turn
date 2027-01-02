@@ -848,7 +848,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       var sendName = picked.name;
       var sendMime = mimeFromFileName(picked.name, kind);
       if (kind == 'image' &&
-          bytes.length > 120 * 1024 &&
+          bytes.length > 80 * 1024 &&
           !picked.name.toLowerCase().endsWith('.gif')) {
         final originalLength = bytes.length;
         final source = bytes;
@@ -1219,6 +1219,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     } catch (_) {}
     _minimized = false;
     _roomPassword = '';
+    _pendingPersonalMode = '';
+    _pendingPersonalPassword = '';
+    _pendingPersonalInvite = false;
     _replyingTo = null;
     _stopTyping();
     _lastReadIncoming = 0;
@@ -1278,6 +1281,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _messageInput.clear();
     _stopTyping();
     _roomPassword = '';
+    _pendingPersonalMode = '';
+    _pendingPersonalPassword = '';
+    _pendingPersonalInvite = false;
     _replyingTo = null;
     _minimized = false;
     _lastReadIncoming = 0;
@@ -1294,6 +1300,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           .whereType<Map<String, dynamic>>()
           .map(_SavedRoom.fromJson)
           .toList();
+      if (!mounted) return;
+      if (((_snapshot?.phase ?? 'idle') == 'idle') &&
+          _pendingPersonalMode.isEmpty) {
+        final savedIds = list.map((room) => room.roomId).toSet();
+        final stale = ProfileStore.personal.keys
+            .where((roomId) => !savedIds.contains(roomId))
+            .toList();
+        for (final roomId in stale) {
+          await ProfileStore.removePersonal(roomId);
+        }
+      }
       if (!mounted) return;
       setState(() {
         _savedRooms = list;
@@ -2018,12 +2035,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
     );
     if (confirmed != true || !mounted) return;
+    final active = _snapshot != null &&
+        _snapshot!.phase != 'idle' &&
+        _snapshot!.phase != 'failed' &&
+        _snapshot!.roomId == room.roomId;
     try {
-      await chatDeleteSaved(roomId: room.roomId);
+      if (active) {
+        if (ProfileStore.personal.containsKey(room.roomId) ||
+            room.role == 'owner') {
+          // Удаляем чат для всех: собеседник/участники получат ChatDeleted
+          // и их сохранённая копия тоже удалится.
+          await chatRoomAction(action: 'delete_chat', target: '', flag: false);
+        } else {
+          await chatDisconnect();
+          await chatDeleteSaved(roomId: room.roomId);
+        }
+      } else {
+        await chatDeleteSaved(roomId: room.roomId);
+      }
       await ProfileStore.removePersonal(room.roomId);
     } catch (error) {
       _showMessage(_cleanError(error));
     }
+    _minimized = false;
+    _roomPassword = '';
+    await _poll();
     await _refreshSavedRooms();
   }
 
@@ -2198,16 +2234,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           final padding = compact
               ? const EdgeInsets.fromLTRB(12, 10, 12, 10)
               : const EdgeInsets.fromLTRB(22, 16, 22, 18);
-          return Padding(
-            padding: padding,
-            child: _buildBody(snap, compact),
-          );
+          return _buildBody(snap, compact, padding);
         },
       ),
     );
   }
 
-  Widget _buildBody(_Snapshot? snap, bool compact) {
+  Widget _buildBody(_Snapshot? snap, bool compact, EdgeInsets padding) {
     if (_rustFailed) {
       final notice = VolnaNotice(
         icon: Icons.waves_rounded,
@@ -2222,17 +2255,43 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           label: const Text('Повторить'),
         ),
       );
-      return compact
-          ? SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: notice,
-            )
-          : notice;
+      return Padding(
+        padding: padding,
+        child: compact
+            ? SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: notice,
+              )
+            : notice,
+      );
     }
     if (!_rustReady || snap == null) {
       return const Center(child: CircularProgressIndicator());
     }
-    return _buildShell(compact, snap.phase == 'idle' ? null : snap);
+    final body = switch (_navTab) {
+      1 => _buildProfileTab(compact),
+      2 => _buildSettingsTab(compact),
+      _ => (snap.phase != 'idle' && !_minimized)
+          ? _buildSession(snap, compact)
+          : _buildChatsTab(compact, snap.phase == 'idle' ? null : snap),
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              padding.left,
+              padding.top,
+              padding.right,
+              0,
+            ),
+            child: body,
+          ),
+        ),
+        _bottomNav(),
+      ],
+    );
   }
 
   bool _isPersonalRoom(String? roomId) =>
@@ -2258,31 +2317,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // Лобби / нижнее меню: Чаты · Профиль · Настройки
   // -------------------------------------------------------------------------
 
-  Widget _buildShell(bool compact, _Snapshot? activeSnap) {
-    final body = switch (_navTab) {
-      1 => _buildProfileTab(compact),
-      2 => _buildSettingsTab(compact),
-      _ => (activeSnap != null && !_minimized)
-          ? _buildSession(activeSnap, compact)
-          : _buildChatsTab(compact, activeSnap),
-    };
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(child: body),
-        _bottomNav(),
-      ],
-    );
-  }
-
   Widget _bottomNav() {
     return Container(
-      margin: const EdgeInsets.only(top: 6),
-      padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 6),
+      padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
       decoration: BoxDecoration(
-        color: VolnaColors.surfaceHigh.withValues(alpha: 0.82),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: VolnaColors.strokeSoft),
+        color: VolnaColors.surface.withValues(alpha: 0.96),
+        border: Border(
+          top: BorderSide(color: VolnaColors.strokeSoft.withValues(alpha: 0.7)),
+        ),
       ),
       child: Row(
         children: [
@@ -2357,8 +2399,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _brandHeader(),
-            const SizedBox(height: 10),
+            _pageHeader('Чаты', showProfile: true, showAdd: true),
+            const SizedBox(height: 6),
             Expanded(child: _savedPanel()),
           ],
         ),
@@ -2378,8 +2420,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _brandHeader(),
-              const SizedBox(height: 12),
+              _pageHeader('Профиль'),
+              const SizedBox(height: 8),
               VolnaCard(
                 padding: const EdgeInsets.all(18),
                 child: Column(
@@ -2535,8 +2577,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _brandHeader(),
-              const SizedBox(height: 12),
+              _pageHeader('Настройки'),
+              const SizedBox(height: 8),
               _accessCard(),
               const SizedBox(height: 12),
               _backgroundSettingCard(),
@@ -2661,85 +2703,54 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _brandHeader() {
+  Widget _pageHeader(
+    String title, {
+    bool showProfile = false,
+    bool showAdd = false,
+  }) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      padding: const EdgeInsets.fromLTRB(4, 2, 2, 2),
       child: Row(
         children: [
-          const VolnaMark(size: 46),
-          const SizedBox(width: 12),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Волна',
-                  style: TextStyle(
-                    fontSize: 25,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.2,
-                    color: VolnaColors.text,
-                    height: 1.1,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  'шифрованные комнаты через VK-звонок',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: VolnaColors.textMuted.withValues(alpha: 0.9),
-                    letterSpacing: 0.1,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () => setState(() => _navTab = 1),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _AvatarView(
-                    avatar: _profileAvatar,
-                    initial: (_profileNickname.trim().isEmpty
-                            ? '+'
-                            : _profileNickname.trim().substring(0, 1))
-                        .toUpperCase(),
-                    color: VolnaColors.aqua,
-                    size: 34,
-                  ),
-                  if (_profileNickname.trim().isNotEmpty) ...[
-                    const SizedBox(width: 7),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 110),
-                      child: Text(
-                        _profileNickname.trim(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: VolnaColors.text,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(width: 4),
-                  const Icon(
-                    Icons.edit_rounded,
-                    size: 14,
-                    color: VolnaColors.textFaint,
-                  ),
-                ],
+            child: Text(
+              title,
+              style: const TextStyle(
+                fontSize: 27,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.4,
+                color: VolnaColors.text,
+                height: 1.1,
               ),
             ),
           ),
+          if (showAdd)
+            IconButton(
+              tooltip: 'Новый чат или группа',
+              onPressed: _showAddMenu,
+              icon: const Icon(
+                Icons.add_circle_outline_rounded,
+                size: 25,
+                color: VolnaColors.aqua,
+              ),
+            ),
+          if (showProfile)
+            InkWell(
+              borderRadius: BorderRadius.circular(24),
+              onTap: () => setState(() => _navTab = 1),
+              child: Padding(
+                padding: const EdgeInsets.all(3),
+                child: _AvatarView(
+                  avatar: _profileAvatar,
+                  initial: (_profileNickname.trim().isEmpty
+                          ? '?'
+                          : _profileNickname.trim().substring(0, 1))
+                      .toUpperCase(),
+                  color: VolnaColors.aqua,
+                  size: 38,
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -2950,59 +2961,22 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         .where((room) => !ProfileStore.personal.containsKey(room.roomId))
         .toList();
     final visible = _savedTab == 0 ? personalRooms : groupRooms;
-    return VolnaCard(
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(
-                Icons.inventory_2_outlined,
-                size: 17,
-                color: VolnaColors.aqua,
-              ),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'Чаты',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w800,
-                    color: VolnaColors.text,
-                  ),
-                ),
-              ),
-              IconButton(
-                tooltip: 'Новый чат или группа',
-                visualDensity: VisualDensity.compact,
-                onPressed: _busy ? null : _showAddMenu,
-                icon: const Icon(
-                  Icons.add_circle_outline_rounded,
-                  size: 20,
-                  color: VolnaColors.aqua,
-                ),
-              ),
-              IconButton(
-                tooltip: 'Обновить',
-                visualDensity: VisualDensity.compact,
-                onPressed: _refreshSavedRooms,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: Row(
             children: [
               Expanded(
                 child: _savedTabButton(
                   index: 0,
-                  icon: Icons.favorite_rounded,
+                  icon: Icons.person_rounded,
                   label: 'Личные',
                   count: personalRooms.length,
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               Expanded(
                 child: _savedTabButton(
                   index: 1,
@@ -3013,131 +2987,84 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ],
           ),
-          if (_savedTab == 0) ...[
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _createPersonalChat,
-                    icon: const Icon(Icons.person_add_alt_1_rounded, size: 16),
-                    label: const Text(
-                      'Новый чат',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _showAddFriendDialog,
-                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
-                    label: const Text(
-                      'По QR/коду',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ] else ...[
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _showCreateGroupDialog,
-                    icon: const Icon(Icons.groups_rounded, size: 16),
-                    label: const Text(
-                      'Создать группу',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _showAddFriendDialog,
-                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
-                    label: const Text(
-                      'По приглашению',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 6),
-          Expanded(
-            child: _savedLoading
-                ? const Center(child: CircularProgressIndicator())
-                : visible.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                _savedTab == 0
-                                    ? Icons.forum_outlined
-                                    : Icons.lock_clock_outlined,
-                                size: 34,
-                                color: VolnaColors.textFaint,
+        ),
+        const SizedBox(height: 4),
+        Expanded(
+          child: _savedLoading
+              ? const Center(child: CircularProgressIndicator())
+              : visible.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _savedTab == 0
+                                  ? Icons.forum_outlined
+                                  : Icons.groups_outlined,
+                              size: 48,
+                              color: VolnaColors.textFaint,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              _savedTab == 0
+                                  ? 'Личных чатов пока нет'
+                                  : 'Групповых чатов пока нет',
+                              style: const TextStyle(
+                                color: VolnaColors.text,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
                               ),
-                              const SizedBox(height: 10),
-                              Text(
-                                _savedTab == 0
-                                    ? 'Личных чатов пока нет'
-                                    : 'Групповых комнат пока нет',
-                                style: const TextStyle(
-                                  color: VolnaColors.textMuted,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              _savedTab == 0
+                                  ? 'Создайте личный чат и покажите другу '
+                                      'QR-код — звонок и чат останутся общими.'
+                                  : 'Создайте группу или войдите по '
+                                      'приглашению.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: VolnaColors.textMuted,
+                                fontSize: 12.5,
+                                height: 1.4,
                               ),
-                              const SizedBox(height: 6),
-                              Text(
+                            ),
+                            const SizedBox(height: 14),
+                            FilledButton.icon(
+                              onPressed: _busy
+                                  ? null
+                                  : (_savedTab == 0
+                                      ? _createPersonalChat
+                                      : _showCreateGroupDialog),
+                              icon: const Icon(Icons.add_rounded, size: 18),
+                              label: Text(
                                 _savedTab == 0
-                                    ? 'Создайте личный чат и покажите другу '
-                                        'QR-код — у вас останется один и тот же '
-                                        'звонок и общий чат.'
-                                    : 'Комнаты сохраняются здесь в зашифрованном '
-                                        'виде. Нажмите на комнату и введите пароль, '
-                                        'чтобы вернуться в неё.',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: VolnaColors.textFaint,
-                                  fontSize: 12,
-                                  height: 1.4,
-                                ),
+                                    ? 'Новый личный чат'
+                                    : 'Создать группу',
                               ),
-                            ],
-                          ),
+                            ),
+                            const SizedBox(height: 4),
+                            TextButton.icon(
+                              onPressed: _busy ? null : _showAddFriendDialog,
+                              icon: const Icon(
+                                Icons.qr_code_scanner_rounded,
+                                size: 17,
+                              ),
+                              label: const Text('Войти по приглашению / QR'),
+                            ),
+                          ],
                         ),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        itemCount: visible.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 8),
-                        itemBuilder: (_, index) => _savedTile(visible[index]),
                       ),
-          ),
-        ],
-      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      itemCount: visible.length,
+                      itemBuilder: (_, index) => _savedTile(visible[index]),
+                    ),
+        ),
+      ],
     );
   }
 
@@ -3148,49 +3075,44 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     required int count,
   }) {
     final selected = _savedTab == index;
-    final radius = BorderRadius.circular(10);
-    return Material(
-      color: Colors.transparent,
-      borderRadius: radius,
-      child: InkWell(
-        borderRadius: radius,
-        onTap: () => setState(() => _savedTab = index),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
-          decoration: BoxDecoration(
-            borderRadius: radius,
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => setState(() => _savedTab = index),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          color: selected
+              ? VolnaColors.aqua.withValues(alpha: 0.16)
+              : Colors.transparent,
+          border: Border.all(
             color: selected
-                ? VolnaColors.aqua.withValues(alpha: 0.14)
-                : VolnaColors.surfaceHigh.withValues(alpha: 0.45),
-            border: Border.all(
-              color: selected
-                  ? VolnaColors.aqua.withValues(alpha: 0.4)
-                  : VolnaColors.strokeSoft,
-            ),
+                ? VolnaColors.aqua.withValues(alpha: 0.38)
+                : VolnaColors.strokeSoft,
           ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                icon,
-                size: 15,
-                color: selected ? VolnaColors.aqua : VolnaColors.textFaint,
-              ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  '$label · $count',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: selected ? VolnaColors.text : VolnaColors.textMuted,
-                  ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 17,
+              color: selected ? VolnaColors.aqua : VolnaColors.textFaint,
+            ),
+            const SizedBox(width: 7),
+            Flexible(
+              child: Text(
+                count > 0 ? '$label · $count' : label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: selected ? VolnaColors.text : VolnaColors.textMuted,
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -3202,116 +3124,146 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final isActive = _snapshot != null &&
         _snapshot!.phase != 'idle' &&
         _snapshot!.roomId == room.roomId;
+    final snap = isActive ? _snapshot : null;
     final color = personal != null
         ? VolnaColors.aqua
         : (isOwner ? VolnaColors.amber : VolnaColors.violet);
     final title = personal != null && personal.title.trim().isNotEmpty
         ? personal.title.trim()
-        : (room.nickname.isEmpty ? 'Комната' : room.nickname);
-    final border = BorderRadius.circular(13);
+        : (room.nickname.isEmpty ? 'Чат' : room.nickname);
+    String preview;
+    if (snap != null && snap.messages.isNotEmpty) {
+      final last = snap.messages.last;
+      final prefix = last.mine
+          ? 'Вы: '
+          : (personal != null
+              ? ''
+              : '${last.nickname.isEmpty ? 'Участник' : last.nickname}: ');
+      preview = '$prefix${_messagePreview(last)}';
+    } else if (personal != null) {
+      preview = snap?.typing.isNotEmpty == true ? 'печатает…' : 'Личный чат';
+    } else {
+      preview = 'Группа · ${room.messages} сообщ.';
+    }
+    final time = _formatListTime(room.updatedAtMs);
     return Material(
       color: Colors.transparent,
-      borderRadius: border,
-      child: Ink(
-        decoration: BoxDecoration(
-          color: VolnaColors.surfaceHigh.withValues(alpha: 0.62),
-          borderRadius: border,
-          border: Border.all(
-            color: isActive
-                ? VolnaColors.aqua.withValues(alpha: 0.45)
-                : VolnaColors.strokeSoft,
-          ),
-        ),
-        child: InkWell(
-          borderRadius: border,
-          onTap: () => _openSavedRoom(room),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(10, 9, 2, 9),
-            child: Row(
-              children: [
-                if (personal != null)
-                  _AvatarView(
-                    avatar: personal.avatar,
-                    initial: title.isEmpty
-                        ? '?'
-                        : title.substring(0, 1).toUpperCase(),
-                    color: color,
-                    size: 32,
-                  )
-                else
-                  Container(
-                    width: 30,
-                    height: 30,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: color.withValues(alpha: 0.13),
-                    ),
-                    child: Icon(
-                      isOwner
-                          ? Icons.workspace_premium_rounded
-                          : Icons.person_rounded,
-                      size: 16,
-                      color: color,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _openSavedRoom(room),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(4, 9, 2, 9),
+          child: Row(
+            children: [
+              if (personal != null)
+                _AvatarView(
+                  avatar: personal.avatar,
+                  initial: title.isEmpty
+                      ? '?'
+                      : title.substring(0, 1).toUpperCase(),
+                  color: color,
+                  size: 48,
+                )
+              else
+                Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        VolnaColors.violet.withValues(alpha: 0.75),
+                        VolnaColors.aqua.withValues(alpha: 0.55),
+                      ],
                     ),
                   ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: VolnaColors.text,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        room.link.isEmpty
-                            ? room.roomId
-                            : 'Код: ${roomCodeFromLink(room.link)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: VolnaColors.textMuted,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        personal != null
-                            ? '${isActive ? 'на связи · ' : ''}личный чат · '
-                                '${_formatDateTime(room.updatedAtMs)}'
-                            : '${isActive ? 'на связи · ' : ''}'
-                                '${isOwner ? 'владелец' : 'участник'} · '
-                                '${room.messages} сообщ. · '
-                                '${_formatDateTime(room.updatedAtMs)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 10.5,
-                          color: VolnaColors.textFaint,
-                        ),
-                      ),
-                    ],
+                  alignment: Alignment.center,
+                  child: const Icon(
+                    Icons.groups_rounded,
+                    size: 24,
+                    color: Colors.white,
                   ),
                 ),
-                IconButton(
-                  tooltip: 'Удалить',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => _deleteSavedRoom(room),
-                  icon: const Icon(
-                    Icons.delete_outline_rounded,
-                    size: 18,
-                    color: VolnaColors.textFaint,
-                  ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: VolnaColors.text,
+                            ),
+                          ),
+                        ),
+                        if (time.isNotEmpty) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            time,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: isActive
+                                  ? VolnaColors.aqua
+                                  : VolnaColors.textFaint,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            preview,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: snap?.typing.isNotEmpty == true &&
+                                      personal != null
+                                  ? VolnaColors.aqua
+                                  : VolnaColors.textMuted,
+                            ),
+                          ),
+                        ),
+                        if (isActive) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: VolnaColors.aqua,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+              IconButton(
+                tooltip: 'Удалить',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _deleteSavedRoom(room),
+                icon: const Icon(
+                  Icons.delete_outline_rounded,
+                  size: 17,
+                  color: VolnaColors.textFaint,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -4404,10 +4356,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ),
         SizedBox(height: compact ? 8 : 12),
         Container(
-          padding: const EdgeInsets.all(6),
+          padding: const EdgeInsets.all(5),
           decoration: BoxDecoration(
-            color: VolnaColors.surfaceHigh.withValues(alpha: 0.78),
-            borderRadius: BorderRadius.circular(19),
+            color: VolnaColors.surfaceHigh.withValues(alpha: 0.82),
+            borderRadius: BorderRadius.circular(26),
             border: Border.all(color: VolnaColors.strokeSoft),
           ),
           child: _recording
@@ -4416,8 +4368,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               SizedBox(
-                width: 44,
-                height: 46,
+                width: 42,
+                height: 42,
                 child: IconButton(
                   tooltip: 'Вложение',
                   onPressed: connected && !_sendingAttachment
@@ -4467,18 +4419,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
               Tooltip(
                 message: 'Отправить',
                 child: SizedBox(
-                  width: 46,
-                  height: 46,
+                  width: 42,
+                  height: 42,
                   child: Material(
                     color: Colors.transparent,
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(21),
                     child: Ink(
                       decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(21),
                         gradient: connected && !_sending
                             ? const LinearGradient(
                                 begin: Alignment.topLeft,
@@ -4496,7 +4448,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                               ),
                       ),
                       child: InkWell(
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(21),
                         onTap: connected && !_sending ? _send : null,
                         child: Center(
                           child: _sending
@@ -5076,112 +5028,110 @@ class _MessageBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final mine = message.mine;
     final time = _formatTime(message.sentAtMs);
-    final sender = mine
-        ? 'Вы'
-        : (message.nickname.isEmpty ? 'Участник' : message.nickname);
+    final sender = message.nickname.isEmpty ? 'Участник' : message.nickname;
     final accent = mine
         ? VolnaColors.aquaBright
         : volnaAvatarColor(
             message.senderId.isEmpty ? message.nickname : message.senderId,
           );
     final initial = sender.isEmpty ? '?' : sender.substring(0, 1).toUpperCase();
+    final hasActions = (onReply != null && message.id.isNotEmpty) ||
+        (canDelete && message.id.isNotEmpty && onDelete != null);
 
     final bubble = Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.fromLTRB(13, 8, 13, 10),
-      constraints: const BoxConstraints(maxWidth: 540),
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(11, 7, 11, 6),
+      constraints: const BoxConstraints(maxWidth: 520),
       decoration: BoxDecoration(
-        color: mine ? null : VolnaColors.bubbleOther,
+        color: mine ? null : const Color(0xFF182835),
         gradient: mine
             ? const LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [Color(0xFF174652), Color(0xFF103543)],
+                colors: [Color(0xFF1B5878), Color(0xFF13455E)],
               )
             : null,
-        borderRadius: BorderRadius.only(
-          topLeft: const Radius.circular(16),
-          topRight: const Radius.circular(16),
-          bottomLeft: Radius.circular(mine ? 16 : 5),
-          bottomRight: Radius.circular(mine ? 5 : 16),
+        borderRadius: const BorderRadius.only(
+          topLeft: Radius.circular(18),
+          topRight: Radius.circular(18),
+          bottomLeft: Radius.circular(18),
+          bottomRight: Radius.circular(6),
         ),
         border: Border.all(
-          color: mine ? VolnaColors.bubbleMineBorder : VolnaColors.strokeSoft,
+          color: mine
+              ? Colors.white.withValues(alpha: 0.08)
+              : VolnaColors.strokeSoft.withValues(alpha: 0.7),
         ),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Text(
-                  sender,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    color: accent,
-                  ),
-                ),
-              ),
-              if (time.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                Text(
-                  time,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: VolnaColors.textFaint,
-                  ),
-                ),
-              ],
-              if (mine) ...[
-                const SizedBox(width: 8),
-                _messageStatusBadge(message.status),
-              ],
-              if (onReply != null && message.id.isNotEmpty) ...[
-                const SizedBox(width: 2),
-                Tooltip(
-                  message: 'Ответить',
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: onReply,
-                    child: const Padding(
-                      padding: EdgeInsets.all(2),
-                      child: Icon(
-                        Icons.reply_rounded,
-                        size: 15,
-                        color: VolnaColors.textFaint,
+          if (!mine || hasActions)
+            Align(
+              alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+              child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!mine)
+                  Flexible(
+                    child: Text(
+                      sender,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: accent,
                       ),
                     ),
-                  ),
-                ),
-              ],
-              if (canDelete && message.id.isNotEmpty && onDelete != null) ...[
-                const SizedBox(width: 2),
-                InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: onDelete,
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(
-                      Icons.delete_outline_rounded,
-                      size: 14,
-                      color: VolnaColors.textFaint,
+                  )
+                else
+                  const SizedBox.shrink(),
+                if (hasActions) ...[
+                  if (!mine) const SizedBox(width: 4),
+                  if (onReply != null && message.id.isNotEmpty)
+                    Tooltip(
+                      message: 'Ответить',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: onReply,
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(
+                            Icons.reply_rounded,
+                            size: 15,
+                            color: VolnaColors.textFaint,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
+                  if (canDelete &&
+                      message.id.isNotEmpty &&
+                      onDelete != null) ...[
+                    const SizedBox(width: 2),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: onDelete,
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.delete_outline_rounded,
+                          size: 15,
+                          color: VolnaColors.textFaint,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ],
-            ],
-          ),
+              ),
+            ),
           if (message.reply != null) ...[
-            const SizedBox(height: 5),
+            const SizedBox(height: 4),
             _replyQuote(message.reply!, mine: mine),
           ],
-          const SizedBox(height: 3),
+          const SizedBox(height: 2),
           if (message.attachment != null) ...[
             _AttachmentView(
               attachment: message.attachment!,
@@ -5198,7 +5148,7 @@ class _MessageBubble extends StatelessWidget {
                 message.text,
                 style: const TextStyle(
                   fontSize: 14,
-                  height: 1.38,
+                  height: 1.35,
                   color: VolnaColors.text,
                 ),
               ),
@@ -5208,10 +5158,33 @@ class _MessageBubble extends StatelessWidget {
               message.text,
               style: const TextStyle(
                 fontSize: 14,
-                height: 1.38,
+                height: 1.35,
                 color: VolnaColors.text,
               ),
             ),
+          const SizedBox(height: 2),
+          Align(
+            alignment: Alignment.bottomRight,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (mine && message.status != 'sending') ...[
+                  _messageStatusBadge(message.status),
+                  const SizedBox(width: 3),
+                ],
+                if (time.isNotEmpty)
+                  Text(
+                    time,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: mine
+                          ? Colors.white.withValues(alpha: 0.62)
+                          : VolnaColors.textFaint,
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -5219,20 +5192,23 @@ class _MessageBubble extends StatelessWidget {
     if (mine) {
       return Align(alignment: Alignment.centerRight, child: bubble);
     }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(right: 8, bottom: 12),
-          child: _AvatarView(
-            avatar: avatar ?? '',
-            initial: initial,
-            color: accent,
-            size: 28,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(right: 7, bottom: 6),
+            child: _AvatarView(
+              avatar: avatar ?? '',
+              initial: initial,
+              color: accent,
+              size: 28,
+            ),
           ),
-        ),
-        Flexible(child: bubble),
-      ],
+          Flexible(child: bubble),
+        ],
+      ),
     );
   }
 }
@@ -5250,20 +5226,9 @@ Widget _messageStatusBadge(String? status) {
     'read' => ('Прочитано', Icons.done_all_rounded, VolnaColors.aquaBright),
     _ => ('Отправлено', Icons.done_rounded, VolnaColors.aqua),
   };
-  return Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Icon(icon, size: 13, color: color),
-      const SizedBox(width: 3),
-      Text(
-        label,
-        style: TextStyle(
-          fontSize: 10,
-          color: color,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-    ],
+  return Tooltip(
+    message: label,
+    child: Icon(icon, size: 15, color: color),
   );
 }
 
@@ -6255,11 +6220,14 @@ String _formatTime(int ms) {
   return '${_two(dt.day)}.${_two(dt.month)} $hm';
 }
 
-String _formatDateTime(int ms) {
+String _formatListTime(int ms) {
   if (ms <= 0) return '';
   final dt = DateTime.fromMillisecondsSinceEpoch(ms);
-  return '${_two(dt.day)}.${_two(dt.month)}.${dt.year} '
-      '${_two(dt.hour)}:${_two(dt.minute)}';
+  final now = DateTime.now();
+  if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+    return '${_two(dt.hour)}:${_two(dt.minute)}';
+  }
+  return '${_two(dt.day)}.${_two(dt.month)}';
 }
 
 class _Snapshot {

@@ -23,8 +23,9 @@ use super::attachments::{
 use super::crypto::{decode_b64, encode_b64, seal_signal, KeyPair};
 use super::events::{Command, Event, Message};
 use super::protocol::{
-    AttachmentChunk, AttachmentMeta, ChatPayload, ChatReply, LinkMessage, RosterEntry,
-    SignalPayload, normalize_nickname, validate_password, validate_text, PROTOCOL_VERSION,
+    ATTACHMENT_BINARY_MAGIC, AttachmentChunk, AttachmentMeta, ChatPayload, ChatReply,
+    LinkMessage, RosterEntry, SignalPayload, decode_attachment_binary, normalize_nickname,
+    validate_password, validate_text, PROTOCOL_VERSION,
 };
 use super::room::{parse_room_link, unix_ms, RoomLink, MAX_MEMBERS};
 use super::signaling::SignalHandle;
@@ -966,6 +967,19 @@ pub(super) fn decode_chat_frame(
     let (room, sender, sequence, plain) = crate::rooms::frames::open(&bytes, room_key)?;
     if room != room_id {
         bail!("кадр относится к другой комнате");
+    }
+    if plain.starts_with(ATTACHMENT_BINARY_MAGIC) {
+        let (attachment, sent_at_ms) = decode_attachment_binary(&plain)?;
+        return Ok(DecodedChat {
+            sender_id: sender,
+            sequence,
+            text: String::new(),
+            sent_at_ms,
+            attachment: Some(attachment),
+            attachment_cancel: None,
+            deleted_ids: Vec::new(),
+            reply: None,
+        });
     }
     match serde_json::from_slice::<ChatPayload>(&plain) {
         Ok(payload) => Ok(DecodedChat {

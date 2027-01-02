@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 /// Raw bytes in one chunk. Base64 + JSON + MGS1 must stay below the 64 KiB
 /// frame limit and the link message limit.
-pub const CHUNK_RAW_BYTES: usize = 44 * 1024;
+pub const CHUNK_RAW_BYTES: usize = 56 * 1024;
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_MIME_LEN: usize = 80;
@@ -244,7 +244,10 @@ pub fn accept_chunk(
     } else {
         states.insert(meta.id.clone(), AttachmentState::new(meta.clone()));
     }
-    let raw = decode_b64(&chunk.data)?;
+    let raw = match chunk.raw.as_ref() {
+        Some(raw) => raw.clone(),
+        None => decode_b64(&chunk.data)?,
+    };
     let state = states.get_mut(&meta.id).expect("attachment state inserted");
     if state.local_ready {
         // The sender already wrote the complete plaintext file before the
@@ -331,6 +334,7 @@ mod tests {
             chunk_count: 1,
             duration_ms: 0,
             data: encode_b64(b"hello"),
+            raw: None,
         };
         assert!(validate_chunk_meta(&good).is_ok());
         let mut bad = good.clone();
@@ -342,6 +346,6 @@ mod tests {
         let mut bad = good.clone();
         bad.chunk_count = 2;
         assert!(validate_chunk_meta(&bad).is_err());
-        assert_eq!(CHUNK_RAW_BYTES, 44 * 1024);
+        assert_eq!(CHUNK_RAW_BYTES, 56 * 1024);
     }
 }

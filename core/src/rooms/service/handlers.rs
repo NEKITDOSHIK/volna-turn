@@ -7,7 +7,8 @@ use super::*;
 use crate::rooms::crypto::{decode_b64, decode_hex_32, link_keys_for_guest, open_signal, random_bytes, random_hex};
 use crate::rooms::events::{ApprovedReady, GuestConnected, GuestPrepared, OwnerPrepared};
 use crate::rooms::protocol::{
-    AdminAction, LinkMessage, RosterEntry, SignalPayload, approval_aad, PROTOCOL_VERSION,
+    AdminAction, LinkMessage, RosterEntry, SignalPayload, approval_aad,
+    encode_attachment_binary, PROTOCOL_VERSION,
 };
 use crate::rooms::store::Role;
 use crate::rooms::tasks::{
@@ -35,6 +36,9 @@ enum LinkOutcome {
     /// direct links to all other members from the roster.
     Joined,
     End(String),
+    /// The room/chat was deleted by another participant: remove the saved
+    /// copy and return to the chat list.
+    Deleted(String),
 }
 
 impl Director {
@@ -554,7 +558,8 @@ impl Director {
                     chunk_index: index,
                     chunk_count: task_meta.chunk_count,
                     duration_ms: task_meta.duration_ms,
-                    data: encode_b64(raw),
+                    data: String::new(),
+                    raw: Some(raw.to_vec()),
                 };
                 let (ack_tx, ack_rx) = oneshot::channel();
                 if tx
@@ -609,30 +614,32 @@ impl Director {
         let room_key = session.room_key;
         let sender_id = session.member_id.clone();
         let sequence = session.next_seq;
-        let payload = ChatPayload {
-            text: String::new(),
-            sent_at_ms,
-            attachment: Some(chunk.clone()),
-            attachment_cancel: None,
-            deleted_ids: Vec::new(),
-            reply: None,
+        let raw = match chunk.raw.clone() {
+            Some(raw) => raw,
+            None => match decode_b64(&chunk.data) {
+                Ok(raw) => raw,
+                Err(_) => return,
+            },
         };
-        let Ok(json) = serde_json::to_vec(&payload) else {
+        let Ok(plain) = encode_attachment_binary(&chunk, &raw, sent_at_ms) else {
             return;
         };
         let Ok(frame) =
-            crate::rooms::frames::seal(&room_id, &sender_id, sequence, &json, &room_key)
+            crate::rooms::frames::seal(&room_id, &sender_id, sequence, &plain, &room_key)
         else {
             return;
         };
         let frame_b64 = encode_b64(&frame);
         session.next_seq = sequence.wrapping_add(1);
+        let mut local_chunk = chunk;
+        local_chunk.data = String::new();
+        local_chunk.raw = Some(raw);
         let decoded = DecodedChat {
             sender_id: sender_id.clone(),
             sequence,
             text: String::new(),
             sent_at_ms,
-            attachment: Some(chunk),
+            attachment: Some(local_chunk),
             attachment_cancel: None,
             deleted_ids: Vec::new(),
             reply: None,
@@ -655,7 +662,7 @@ impl Director {
             }
             return;
         }
-        let _ = broadcast_chat_frame(session, &frame_b64, None);
+        let _ = broadcast_binary_frame(session, &frame, None);
         if outcome == IngestOutcome::AttachmentCompleted {
             if let Some(handle) = self.uploads.remove(&upload_id) {
                 handle.abort();
@@ -925,6 +932,7 @@ impl Director {
             }
             "delete_message" => self.delete_message(target),
             "delete_room" => self.delete_room(),
+            "delete_chat" => self.delete_chat(),
             "transfer_owner" => self.transfer_owner(target),
             _ => Err("Неизвестное действие".to_owned()),
         }
@@ -991,28 +999,22 @@ impl Director {
         if session.role != Role::Owner {
             return Err("Удалить комнату может только владелец".to_owned());
         }
-        let room_id = session.room_link.room_id.clone();
-        for (_, handle) in self.uploads.drain() {
-            handle.abort();
-        }
-        let Some(session) = self.session.take() else {
-            return Ok(());
+        self.delete_session_and_saved("Владелец удалил комнату")
+    }
+
+    /// Delete a personal chat (or, for the owner, a group) for everyone:
+    /// connected participants drop it from their saved chats and leave.
+    fn delete_chat(&mut self) -> Result<(), String> {
+        let Some(session) = self.session.as_ref() else {
+            return Err("Нет активной комнаты".to_owned());
         };
-        if session.phase == Phase::Connected {
-            let bytes = serde_json::to_vec(&LinkMessage::Removed {
-                v: PROTOCOL_VERSION,
-                reason: "Владелец удалил комнату".to_owned(),
-            })
-            .unwrap_or_default();
-            for state in session.peer_links.values() {
-                state.link.send_then_close(bytes.clone());
-            }
+        if session.role != Role::Owner && session.members.len() > 2 {
+            return Err(
+                "Удалить групповой чат может только владелец; участник может удалить только личный чат."
+                    .to_owned(),
+            );
         }
-        drop(session);
-        if !room_id.is_empty() {
-            delete_room_dir(&room_id).map_err(err_text)?;
-        }
-        Ok(())
+        self.delete_session_and_saved("Чат удалён")
     }
 
     /// Explicitly hand the owner role to another participant. Unlike the old
@@ -1618,6 +1620,7 @@ impl Director {
             PeerJoin(SignalPayload),
             PeerReady(SignalPayload),
             FastFrame(SignalPayload),
+            ChatDeleted { from_id: String, reason: String },
             GuestApproved(SignalPayload),
             GuestRejected { instance_id: String, reason: String },
         }
@@ -1658,6 +1661,13 @@ impl Director {
                 (_, Phase::Connected, Some(payload @ SignalPayload::FastFrame { .. })) => {
                     Parsed::FastFrame(payload)
                 }
+                (
+                    _,
+                    Phase::Connected,
+                    Some(SignalPayload::ChatDeleted {
+                        from_id, reason, ..
+                    }),
+                ) => Parsed::ChatDeleted { from_id, reason },
                 (Role::Guest, Phase::WaitingApproval, Some(payload @ SignalPayload::JoinApproved { .. })) => {
                     Parsed::GuestApproved(payload)
                 }
@@ -1751,6 +1761,9 @@ impl Director {
                 {
                     self.on_fast_frame(v, from_id, frame);
                 }
+            }
+            Parsed::ChatDeleted { from_id, reason } => {
+                self.on_remote_chat_deleted(&from_id, &reason);
             }
             Parsed::GuestApproved(payload) => {
                 if let SignalPayload::JoinApproved {
@@ -2255,24 +2268,104 @@ impl Director {
 
     fn on_link_message(&mut self, generation: u64, link_id: String, bytes: Vec<u8>) {
         let tx = self.tx.clone();
-        let Some(session) = self.session.as_mut() else {
-            return;
+        let outcome = {
+            let Some(session) = self.session.as_mut() else {
+                return;
+            };
+            if session.generation != generation {
+                return;
+            }
+            session_on_link_message(session, &link_id, &bytes)
         };
-        if session.generation != generation {
-            return;
-        }
-        match session_on_link_message(session, &link_id, &bytes) {
-            LinkOutcome::Continue => ensure_mesh_links(session, &tx),
-            LinkOutcome::Joined => ensure_mesh_links(session, &tx),
+        match outcome {
+            LinkOutcome::Continue | LinkOutcome::Joined => {
+                if let Some(session) = self.session.as_mut() {
+                    ensure_mesh_links(session, &tx);
+                }
+            }
             LinkOutcome::End(reason) => {
                 let reason = if reason.trim().is_empty() {
                     "Комната закрыта".to_owned()
                 } else {
                     reason
                 };
-                fail_session(session, reason);
+                if let Some(session) = self.session.as_mut() {
+                    fail_session(session, reason);
+                }
             }
+            LinkOutcome::Deleted(_) => self.delete_session_local(),
         }
+    }
+
+    /// Remove the current session and its saved room after a remote deletion.
+    fn delete_session_local(&mut self) {
+        for (_, handle) in self.uploads.drain() {
+            handle.abort();
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let room_id = session.room_link.room_id.clone();
+        drop(session);
+        if !room_id.is_empty() {
+            let _ = delete_room_dir(&room_id);
+        }
+    }
+
+    /// Broadcaster for "chat deleted": remove every saved copy and leave.
+    fn broadcast_chat_deleted(session: &ActiveSession, reason: &str) {
+        let link_message = serde_json::to_vec(&LinkMessage::ChatDeleted {
+            v: PROTOCOL_VERSION,
+            reason: reason.to_owned(),
+        })
+        .unwrap_or_default();
+        for state in session.peer_links.values() {
+            state.link.send_then_close(link_message.clone());
+        }
+        if let Some(signal) = session.signal.as_ref() {
+            let payload = SignalPayload::ChatDeleted {
+                v: PROTOCOL_VERSION,
+                from_id: session.member_id.clone(),
+                reason: reason.to_owned(),
+            };
+            let _ = send_signal_payload(
+                signal,
+                &session.password_key,
+                &session.room_link.room_id,
+                &payload,
+            );
+        }
+    }
+
+    fn delete_session_and_saved(&mut self, reason: &str) -> Result<(), String> {
+        for (_, handle) in self.uploads.drain() {
+            handle.abort();
+        }
+        let Some(session) = self.session.take() else {
+            return Ok(());
+        };
+        if session.phase == Phase::Connected {
+            Self::broadcast_chat_deleted(&session, reason);
+        }
+        let room_id = session.room_link.room_id.clone();
+        drop(session);
+        if !room_id.is_empty() {
+            delete_room_dir(&room_id).map_err(err_text)?;
+        }
+        Ok(())
+    }
+
+    fn on_remote_chat_deleted(&mut self, from_id: &str, _reason: &str) {
+        let valid = self.session.as_ref().is_some_and(|session| {
+            session.generation != 0
+                && session.phase == Phase::Connected
+                && from_id != session.member_id
+                && session.members.iter().any(|entry| entry.id == from_id)
+        });
+        if !valid {
+            return;
+        }
+        self.delete_session_local();
     }
 
     fn on_link_closed(&mut self, generation: u64, link_id: String, reason: String) {
@@ -2614,6 +2707,13 @@ impl Director {
 // ---------------------------------------------------------------------------
 
 fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[u8]) -> LinkOutcome {
+    if bytes.first() == Some(&LINK_BINARY_CHAT_TAG) && bytes.len() > 1 {
+        if session.phase == Phase::Connected {
+            let frame_b64 = encode_b64(&bytes[1..]);
+            peer_on_chat(session, link_id, frame_b64);
+        }
+        return LinkOutcome::Continue;
+    }
     let Ok(message) = serde_json::from_slice::<LinkMessage>(bytes) else {
         return LinkOutcome::Continue;
     };
@@ -2742,6 +2842,16 @@ fn session_on_link_message(session: &mut ActiveSession, link_id: &str, bytes: &[
             }
             LinkOutcome::End(if reason.trim().is_empty() {
                 "Вас удалили из комнаты".to_owned()
+            } else {
+                reason
+            })
+        }
+        LinkMessage::ChatDeleted { v, reason } => {
+            if v != PROTOCOL_VERSION {
+                return LinkOutcome::Continue;
+            }
+            LinkOutcome::Deleted(if reason.trim().is_empty() {
+                "Чат удалён".to_owned()
             } else {
                 reason
             })
@@ -3408,6 +3518,26 @@ fn send_fast_frame(session: &ActiveSession, frame_b64: &str) {
         &session.room_link.room_id,
         &payload,
     );
+}
+
+/// Binary link-message tag carrying one raw MGS1 frame without outer base64.
+const LINK_BINARY_CHAT_TAG: u8 = 1;
+
+/// Send an attachment chunk as a raw MGS1 frame (no JSON/base64 envelope) to
+/// every connected peer: roughly halves internet traffic for photos/videos.
+fn broadcast_binary_frame(session: &ActiveSession, raw_frame: &[u8], except: Option<&str>) {
+    if raw_frame.is_empty() {
+        return;
+    }
+    let mut wire = Vec::with_capacity(1 + raw_frame.len());
+    wire.push(LINK_BINARY_CHAT_TAG);
+    wire.extend_from_slice(raw_frame);
+    for (peer_id, state) in session.peer_links.iter() {
+        if except == Some(peer_id.as_str()) {
+            continue;
+        }
+        let _ = state.link.send(wire.clone());
+    }
 }
 
 /// Send one sealed chat frame directly to every connected peer (mesh, no hub).

@@ -41,7 +41,8 @@ Uint8List? compressImage(
   return Uint8List.fromList(encoded);
 }
 
-Uint8List? compressPhotoBytes(Uint8List input) => compressImage(input);
+Uint8List? compressPhotoBytes(Uint8List input) =>
+    compressImage(input, maxSide: 1600, quality: 80);
 
 Uint8List? compressAvatarBytes(Uint8List input) =>
     compressImage(input, maxSide: 128, quality: 74);

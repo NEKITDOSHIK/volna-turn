@@ -78,6 +78,13 @@ pub enum SignalPayload {
         from_id: String,
         frame: String,
     },
+    /// A participant deleted the personal chat; every connected member should
+    /// remove its saved copy and leave the room.
+    ChatDeleted {
+        v: u8,
+        from_id: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +162,11 @@ pub enum LinkMessage {
     },
     /// The room was deleted or this member was removed by an admin/owner.
     Removed {
+        v: u8,
+        reason: String,
+    },
+    /// The room/chat was deleted; remove the saved copy and leave.
+    ChatDeleted {
         v: u8,
         reason: String,
     },
@@ -236,8 +248,121 @@ pub struct AttachmentChunk {
     pub chunk_count: u32,
     #[serde(default)]
     pub duration_ms: u64,
-    /// Base64 of raw plaintext bytes; the whole chunk frame is sealed by MGS1.
+    /// Base64 of raw plaintext bytes; the whole chunk frame is sealed by MGS1
+    /// (legacy JSON frames). Compact binary frames leave this empty and fill
+    /// `raw` instead.
     pub data: String,
+    /// Raw chunk bytes for compact binary frames (never serialized to JSON).
+    #[serde(skip)]
+    pub raw: Option<Vec<u8>>,
+}
+
+/// Magic prefix of compact binary attachment-chunk plaintext inside an MGS1
+/// frame. Avoids double base64 overhead on the wire for large files/photos.
+pub const ATTACHMENT_BINARY_MAGIC: &[u8; 4] = b"VBA1";
+const MAX_BINARY_FIELD: usize = 4096;
+const MAX_BINARY_RAW: usize = 64 * 1024;
+
+fn put_bin_str(out: &mut Vec<u8>, value: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() > MAX_BINARY_FIELD {
+        bail!("слишком длинное поле вложения");
+    }
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_bin_str(input: &[u8], at: &mut usize) -> Result<String> {
+    if *at + 2 > input.len() {
+        bail!("усечённое вложение");
+    }
+    let len = u16::from_be_bytes(input[*at..*at + 2].try_into().expect("2 bytes")) as usize;
+    *at += 2;
+    if len > MAX_BINARY_FIELD || *at + len > input.len() {
+        bail!("некорректное поле вложения");
+    }
+    let value = String::from_utf8(input[*at..*at + len].to_vec())?;
+    *at += len;
+    Ok(value)
+}
+
+/// Encode an attachment chunk as compact binary plaintext for MGS1.
+pub fn encode_attachment_binary(
+    chunk: &AttachmentChunk,
+    raw: &[u8],
+    sent_at_ms: u64,
+) -> Result<Vec<u8>> {
+    if raw.len() > MAX_BINARY_RAW {
+        bail!("часть вложения слишком большая");
+    }
+    let mut out = Vec::with_capacity(raw.len() + 128);
+    out.extend_from_slice(ATTACHMENT_BINARY_MAGIC);
+    put_bin_str(&mut out, &chunk.id)?;
+    put_bin_str(&mut out, &chunk.kind)?;
+    put_bin_str(&mut out, &chunk.name)?;
+    put_bin_str(&mut out, &chunk.mime)?;
+    out.extend_from_slice(&chunk.size.to_be_bytes());
+    out.extend_from_slice(&chunk.chunk_index.to_be_bytes());
+    out.extend_from_slice(&chunk.chunk_count.to_be_bytes());
+    out.extend_from_slice(&chunk.duration_ms.to_be_bytes());
+    out.extend_from_slice(&sent_at_ms.to_be_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    out.extend_from_slice(raw);
+    Ok(out)
+}
+
+/// Decode compact binary attachment-chunk plaintext.
+pub fn decode_attachment_binary(plain: &[u8]) -> Result<(AttachmentChunk, u64)> {
+    if !plain.starts_with(ATTACHMENT_BINARY_MAGIC) {
+        bail!("не бинарный кадр вложения");
+    }
+    let mut at = 4usize;
+    let id = take_bin_str(plain, &mut at)?;
+    let kind = take_bin_str(plain, &mut at)?;
+    let name = take_bin_str(plain, &mut at)?;
+    let mime = take_bin_str(plain, &mut at)?;
+    let take_u64 = |at: &mut usize| -> Result<u64> {
+        if *at + 8 > plain.len() {
+            bail!("усечённое вложение");
+        }
+        let value = u64::from_be_bytes(plain[*at..*at + 8].try_into().expect("8 bytes"));
+        *at += 8;
+        Ok(value)
+    };
+    let take_u32 = |at: &mut usize| -> Result<u32> {
+        if *at + 4 > plain.len() {
+            bail!("усечённое вложение");
+        }
+        let value = u32::from_be_bytes(plain[*at..*at + 4].try_into().expect("4 bytes"));
+        *at += 4;
+        Ok(value)
+    };
+    let size = take_u64(&mut at)?;
+    let chunk_index = take_u32(&mut at)?;
+    let chunk_count = take_u32(&mut at)?;
+    let duration_ms = take_u64(&mut at)?;
+    let sent_at_ms = take_u64(&mut at)?;
+    let raw_len = take_u32(&mut at)? as usize;
+    if raw_len > MAX_BINARY_RAW || at + raw_len != plain.len() {
+        bail!("некорректный размер части вложения");
+    }
+    let raw = plain[at..at + raw_len].to_vec();
+    Ok((
+        AttachmentChunk {
+            id,
+            kind,
+            name,
+            mime,
+            size,
+            chunk_index,
+            chunk_count,
+            duration_ms,
+            data: String::new(),
+            raw: Some(raw),
+        },
+        sent_at_ms,
+    ))
 }
 
 impl AttachmentChunk {
@@ -333,6 +458,33 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn attachment_binary_round_trips_without_base64() {
+        let chunk = AttachmentChunk {
+            id: "att-123".into(),
+            kind: "image".into(),
+            name: "фото.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: 123456,
+            chunk_index: 2,
+            chunk_count: 5,
+            duration_ms: 0,
+            data: String::new(),
+            raw: None,
+        };
+        let raw: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let encoded = encode_attachment_binary(&chunk, &raw, 1_700_000_000_000).unwrap();
+        assert!(encoded.starts_with(ATTACHMENT_BINARY_MAGIC));
+        let (decoded, sent_at) = decode_attachment_binary(&encoded).unwrap();
+        assert_eq!(sent_at, 1_700_000_000_000);
+        assert_eq!(decoded.id, chunk.id);
+        assert_eq!(decoded.name, chunk.name);
+        assert_eq!(decoded.chunk_index, 2);
+        assert_eq!(decoded.chunk_count, 5);
+        assert_eq!(decoded.raw.as_deref(), Some(raw.as_slice()));
+        assert!(decoded.data.is_empty());
     }
 
     #[test]

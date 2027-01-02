@@ -16,8 +16,8 @@ void main() {
     expect(compressed!.isNotEmpty, isTrue);
     final decoded = img.decodeImage(compressed);
     expect(decoded, isNotNull);
-    expect(decoded!.width, 2048);
-    expect(decoded.height, lessThanOrEqualTo(2048));
+    expect(decoded!.width, 1600);
+    expect(decoded.height, lessThanOrEqualTo(1600));
     expect(decoded.width, lessThan(2600));
   });
 }
